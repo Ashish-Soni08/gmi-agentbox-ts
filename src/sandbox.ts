@@ -1,6 +1,11 @@
 export { DEFAULT_SANDBOX_BASE_URL, SandboxClient } from "./sandbox/client.js";
 export { ProductCatalogCollection, QuotaCollection } from "./sandbox/catalog.js";
-export { Execution, isTerminalExecutionStatus, SandboxCommands } from "./sandbox/commands.js";
+export {
+  Execution,
+  isTerminalExecutionStatus,
+  SandboxCommands,
+  type ExecutionResult,
+} from "./sandbox/commands.js";
 export { SandboxFiles } from "./sandbox/files.js";
 export { openSandbox, withSandbox, type DisposableSandbox } from "./sandbox/lifecycle.js";
 export { ConnectedSandbox, Sandbox, SandboxCollection } from "./sandbox/sandboxes.js";

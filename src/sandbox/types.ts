@@ -10,6 +10,7 @@ import type {
   TemplateId,
 } from "../core/brands.js";
 import type { FetchLike, TelemetryEvent } from "../core/http.js";
+import type { WebSocketConstructor } from "../core/websocket.js";
 
 export const SANDBOX_CONTROL_STATES = [
   "provisioning",
@@ -359,21 +360,7 @@ export interface ShellControlResult {
   readonly status: SandboxShellStatus;
 }
 
-export interface WebSocketLike {
-  binaryType: string;
-  readonly readyState: number;
-  send(data: Uint8Array | ArrayBuffer | string): void;
-  close(code?: number, reason?: string): void;
-  addEventListener(type: string, listener: (event: unknown) => void): void;
-  removeEventListener(type: string, listener: (event: unknown) => void): void;
-}
-
-export interface WebSocketConstructor {
-  new (
-    url: string,
-    protocolsOrOptions?: string | string[] | Record<string, unknown>,
-  ): WebSocketLike;
-}
+export type { WebSocketConstructor, WebSocketLike } from "../core/websocket.js";
 
 export interface ShellAttachOptions {
   readonly connectUrl?: string | undefined;

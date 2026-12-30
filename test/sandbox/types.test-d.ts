@@ -6,6 +6,7 @@ import type {
   DataPlaneToken,
   EgressConfig,
   ExecutionData,
+  ExecutionResult,
   Sandbox,
   SandboxClient,
   SandboxId,
@@ -85,14 +86,30 @@ describe("Sandbox v2 compile-time invariants", () => {
     >();
   });
 
-  it("narrows ExecutionData by status", () => {
-    const check = (exec: ExecutionData): void => {
+  it("narrows ExecutionData and ExecutionResult directly by status and preserves ConnectedSandbox on pause/resume", () => {
+    const checkData = (exec: ExecutionData): void => {
       if (exec.status === "succeeded") {
         expectTypeOf(exec.exitCode).toEqualTypeOf<number>();
       } else if (exec.status === "running") {
         expectTypeOf(exec.exitCode).toEqualTypeOf<null>();
       }
     };
-    void check;
+    const checkHandle = (exec: ExecutionResult): void => {
+      if (exec.status === "succeeded") {
+        expectTypeOf(exec.exitCode).toEqualTypeOf<number>();
+      } else if (exec.status === "running") {
+        expectTypeOf(exec.exitCode).toEqualTypeOf<null>();
+      }
+      if (exec.isSucceeded()) {
+        expectTypeOf(exec.exitCode).toEqualTypeOf<number>();
+      }
+    };
+    void checkData;
+    void checkHandle;
+
+    expectTypeOf<ReturnType<ConnectedSandbox["pause"]>>().toEqualTypeOf<Promise<ConnectedSandbox>>();
+    expectTypeOf<ReturnType<ConnectedSandbox["resume"]>>().toEqualTypeOf<Promise<ConnectedSandbox>>();
+    expectTypeOf<ReturnType<ConnectedSandbox["refresh"]>>().toEqualTypeOf<Promise<ConnectedSandbox>>();
+    expectTypeOf<ReturnType<ConnectedSandbox["waitUntilRunning"]>>().toEqualTypeOf<Promise<ConnectedSandbox>>();
   });
 });

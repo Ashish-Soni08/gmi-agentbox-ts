@@ -160,7 +160,6 @@ describe("AgentBoxClient — catalog, agents, generatedApiKey preservation, and 
 
     try {
       const client = new AgentBoxClient({ apiKey: "ab-key", baseUrl: server.url });
-      expect(client.health()).toEqual({ status: "ok", baseUrl: server.url, authenticated: true });
 
       const e1 = await client.eligibility();
       expect(e1.eligible).toBe(true);

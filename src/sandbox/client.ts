@@ -1,23 +1,16 @@
 import { asControlPlaneToken, type ControlPlaneToken, type SandboxKey } from "../core/brands.js";
 import { parseSandboxV2Error } from "../core/errors.js";
 import { HttpTransport } from "../core/http.js";
+import { PlaneClient, readEnv } from "../core/plane.js";
 import { assertValidApiKey, assertValidBaseUrl } from "../core/validation.js";
 import { ProductCatalogCollection, QuotaCollection } from "./catalog.js";
-import { openSandbox } from "./lifecycle.js";
+import type { ControlPlaneDeps } from "./deps.js";
 import { SandboxCollection } from "./sandboxes.js";
-import { SnapshotCollection, type ControlPlaneDeps } from "./snapshots.js";
+import { SnapshotCollection } from "./snapshots.js";
 import { TemplateCollection } from "./templates.js";
-import type { CreateSandboxInput, SandboxClientOptions, WaitOptions } from "./types.js";
-import type { DisposableSandbox } from "./lifecycle.js";
+import type { SandboxClientOptions } from "./types.js";
 
 export const DEFAULT_SANDBOX_BASE_URL = "https://console.gmicloud.ai/api/v2";
-
-function readEnv(name: string): string | undefined {
-  if (typeof process === "undefined" || typeof process.env === "undefined") {
-    return undefined;
-  }
-  return process.env[name];
-}
 
 function defaultDataPlaneUrlBuilder(sandboxKey: SandboxKey, domain: string): string {
   return `https://${sandboxKey}.${domain}`;
@@ -26,9 +19,7 @@ function defaultDataPlaneUrlBuilder(sandboxKey: SandboxKey, domain: string): str
 export class SandboxClient {
   readonly baseUrl: string;
   readonly defaultIdcName: string | undefined;
-  readonly sandboxes: SandboxCollection & {
-    open(input: CreateSandboxInput, waitOptions?: WaitOptions): Promise<DisposableSandbox>;
-  };
+  readonly sandboxes: SandboxCollection;
   readonly templates: TemplateCollection;
   readonly snapshots: SnapshotCollection;
   readonly products: ProductCatalogCollection;
@@ -47,7 +38,8 @@ export class SandboxClient {
 
     const envIdc = readEnv("GMI_SANDBOX_IDC_NAME")?.trim();
     const optIdc = options?.defaultIdcName?.trim();
-    this.defaultIdcName = optIdc && optIdc.length > 0 ? optIdc : envIdc && envIdc.length > 0 ? envIdc : undefined;
+    this.defaultIdcName =
+      optIdc && optIdc.length > 0 ? optIdc : envIdc && envIdc.length > 0 ? envIdc : undefined;
 
     this.transport = new HttpTransport({
       fetch: options?.fetch,
@@ -60,32 +52,30 @@ export class SandboxClient {
       errorParser: parseSandboxV2Error,
     });
 
-    const cpDeps: ControlPlaneDeps = {
+    const plane = new PlaneClient({
       transport: this.transport,
       baseUrl: this.baseUrl,
       authHeaders: () => ({
         Accept: "application/json",
         Authorization: `Bearer ${this.apiKey}`,
       }),
-      defaultIdcName: this.defaultIdcName,
       sleep: options?.sleep,
       now: options?.now,
+    });
+
+    const cpDeps: ControlPlaneDeps = {
+      plane,
+      defaultIdcName: this.defaultIdcName,
     };
 
     this.snapshots = new SnapshotCollection(cpDeps);
     this.templates = new TemplateCollection(cpDeps);
     this.products = new ProductCatalogCollection(cpDeps);
     this.quotas = new QuotaCollection(cpDeps);
-
-    const sandboxCollection = new SandboxCollection({
+    this.sandboxes = new SandboxCollection({
       ...cpDeps,
       snapshots: this.snapshots,
       dataPlaneUrlBuilder: options?.dataPlaneUrlBuilder ?? defaultDataPlaneUrlBuilder,
-    });
-
-    this.sandboxes = Object.assign(sandboxCollection, {
-      open: (input: CreateSandboxInput, waitOptions?: WaitOptions) =>
-        openSandbox(this, input, waitOptions),
     });
   }
 }

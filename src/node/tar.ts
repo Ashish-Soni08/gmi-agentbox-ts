@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -10,9 +11,9 @@ export interface PackDirectoryOptions {
   readonly maxUnpackedBytes?: number | undefined;
   readonly ignore?: ((relativePosixPath: string) => boolean) | undefined;
   /**
-   * How to handle symlinks pointing outside `rootDir`.
+   * How to handle symlinks pointing outside `rootDir` or creating directory cycles.
    * - `"error"` (default): throw ValidationError
-   * - `"skip"`: omit escaping symlinks from the archive
+   * - `"skip"`: omit escaping/cyclic symlinks from the archive
    */
   readonly escapingSymlinks?: "error" | "skip" | undefined;
 }
@@ -25,6 +26,12 @@ export interface PackedArchive {
   readonly skippedSymlinks: readonly string[];
 }
 
+interface PendingDirHeader {
+  readonly relPosix: string;
+  readonly mode: number;
+  readonly mtimeMs: number;
+}
+
 function writeOctal(buf: Buffer, offset: number, length: number, value: number): void {
   const str = Math.max(0, Math.floor(value))
     .toString(8)
@@ -34,18 +41,44 @@ function writeOctal(buf: Buffer, offset: number, length: number, value: number):
 }
 
 function splitUstarName(posixPath: string): { readonly name: string; readonly prefix: string } {
-  const bytes = Buffer.byteLength(posixPath, "utf8");
-  if (bytes <= 100) {
-    return { name: posixPath, prefix: "" };
+  const trySplit = (candidate: string): { readonly name: string; readonly prefix: string } | null => {
+    if (Buffer.byteLength(candidate, "utf8") <= 100) {
+      return { name: candidate, prefix: "" };
+    }
+
+    for (
+      let slashIdx = candidate.lastIndexOf("/");
+      slashIdx > 0;
+      slashIdx = candidate.lastIndexOf("/", slashIdx - 1)
+    ) {
+      const name = candidate.slice(slashIdx + 1);
+      const nameBytes = Buffer.byteLength(name, "utf8");
+      if (nameBytes === 0) {
+        continue; // Skip trailing "/" on directory entries
+      }
+      if (nameBytes > 100) {
+        break; // Moving further left only makes `name` longer
+      }
+      const prefix = candidate.slice(0, slashIdx);
+      if (Buffer.byteLength(prefix, "utf8") <= 155) {
+        return { name, prefix };
+      }
+    }
+    return null;
+  };
+
+  const direct = trySplit(posixPath);
+  if (direct !== null) {
+    return direct;
   }
-  const slashIdx = posixPath.indexOf("/", posixPath.length - 100);
-  if (slashIdx > 0) {
-    const prefix = posixPath.slice(0, slashIdx);
-    const name = posixPath.slice(slashIdx + 1);
-    if (Buffer.byteLength(prefix, "utf8") <= 155 && Buffer.byteLength(name, "utf8") <= 100) {
-      return { name, prefix };
+  // For typeFlag "5" directory entries, the trailing "/" is optional in POSIX ustar.
+  if (posixPath.endsWith("/")) {
+    const trimmed = trySplit(posixPath.slice(0, -1));
+    if (trimmed !== null) {
+      return trimmed;
     }
   }
+
   throw new ValidationError(`Archive path exceeds POSIX ustar length limits: "${posixPath}"`);
 }
 
@@ -86,7 +119,10 @@ function buildUstarHeader(entry: {
 
 function isWithinRoot(rootReal: string, candidateReal: string): boolean {
   const rel = path.relative(rootReal, candidateReal);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
 }
 
 export async function packDirectoryToTarGz(
@@ -95,32 +131,162 @@ export async function packDirectoryToTarGz(
 ): Promise<PackedArchive> {
   const maxUnpackedBytes = options?.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES;
   const escapingPolicy = options?.escapingSymlinks ?? "error";
+  const ignoreHasNegations = Boolean(
+    (options?.ignore as { readonly hasNegations?: boolean } | undefined)?.hasNegations,
+  );
   const rootReal = await fs.realpath(rootDir);
 
-  const chunks: Buffer[] = [];
+  const gzip = zlib.createGzip();
+  const sha256Hash = crypto.createHash("sha256");
+  const gzChunks: Buffer[] = [];
+  let streamError: unknown = undefined;
+
+  const gzipDone = new Promise<void>((resolve, reject) => {
+    gzip.on("data", (chunk: Buffer) => {
+      sha256Hash.update(chunk);
+      gzChunks.push(chunk);
+    });
+    gzip.on("end", resolve);
+    gzip.on("error", (err) => {
+      streamError = err;
+      reject(err);
+    });
+  });
+  // Prevent unhandled rejection if we abort early during walk().
+  gzipDone.catch(() => {});
+
+  const writeChunk = async (buf: Buffer): Promise<void> => {
+    if (streamError !== undefined) {
+      throw streamError;
+    }
+    if (!gzip.write(buf)) {
+      await once(gzip, "drain");
+    }
+  };
+
+  const emittedDirs = new Set<string>();
   const skippedSymlinks: string[] = [];
   let unpackedBytes = 0;
   let fileCount = 0;
 
-  async function walk(currentDir: string, relDirPosix: string): Promise<void> {
+  async function emitDirHeader(dir: PendingDirHeader): Promise<void> {
+    if (emittedDirs.has(dir.relPosix)) {
+      return;
+    }
+    emittedDirs.add(dir.relPosix);
+    await writeChunk(
+      buildUstarHeader({
+        posixPath: `${dir.relPosix}/`,
+        size: 0,
+        mode: dir.mode || 0o755,
+        mtimeSec: Math.floor(dir.mtimeMs / 1000),
+        typeFlag: "5",
+      }),
+    );
+  }
+
+  async function appendFile(
+    diskPath: string,
+    relPosix: string,
+    stat: { readonly size: number; readonly mode: number; readonly mtimeMs: number },
+    pendingDirs: readonly PendingDirHeader[],
+  ): Promise<void> {
+    unpackedBytes += stat.size;
+    if (unpackedBytes > maxUnpackedBytes) {
+      throw new ValidationError(
+        `Unpacked archive size (${unpackedBytes} bytes) exceeds limit of ${maxUnpackedBytes} bytes`,
+      );
+    }
+
+    for (const dir of pendingDirs) {
+      await emitDirHeader(dir);
+    }
+
+    const content = await fs.readFile(diskPath);
+    await writeChunk(
+      buildUstarHeader({
+        posixPath: relPosix,
+        size: content.byteLength,
+        mode: stat.mode || 0o644,
+        mtimeSec: Math.floor(stat.mtimeMs / 1000),
+        typeFlag: "0",
+      }),
+    );
+    await writeChunk(content);
+    const remainder = content.byteLength % 512;
+    if (remainder !== 0) {
+      await writeChunk(Buffer.alloc(512 - remainder, 0));
+    }
+    fileCount += 1;
+  }
+
+  async function enterDirectory(
+    targetDir: string,
+    targetReal: string,
+    relPosix: string,
+    stat: { readonly mode: number; readonly mtimeMs: number },
+    ignored: boolean,
+    ancestors: ReadonlySet<string>,
+    pendingDirs: readonly PendingDirHeader[],
+  ): Promise<void> {
+    if (ancestors.has(targetReal)) {
+      if (escapingPolicy === "skip") {
+        skippedSymlinks.push(relPosix);
+        return;
+      }
+      throw new ValidationError(`Cyclic symlink detected in archive: "${relPosix}"`);
+    }
+
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(targetReal);
+    const dirHeader: PendingDirHeader = {
+      relPosix,
+      mode: stat.mode,
+      mtimeMs: stat.mtimeMs,
+    };
+
+    if (ignored) {
+      await walk(targetDir, relPosix, nextAncestors, [...pendingDirs, dirHeader]);
+    } else {
+      for (const dir of pendingDirs) {
+        await emitDirHeader(dir);
+      }
+      await emitDirHeader(dirHeader);
+      await walk(targetDir, relPosix, nextAncestors, []);
+    }
+  }
+
+  async function walk(
+    currentDir: string,
+    relDirPosix: string,
+    ancestors: ReadonlySet<string>,
+    pendingDirs: readonly PendingDirHeader[],
+  ): Promise<void> {
     const entries = await fs.readdir(currentDir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       const relPosix = relDirPosix.length > 0 ? `${relDirPosix}/${entry.name}` : entry.name;
+      const ignored = options?.ignore?.(relPosix) ?? false;
 
-      if (options?.ignore?.(relPosix)) {
+      if (ignored && !ignoreHasNegations) {
         continue;
       }
 
       const lstat = await fs.lstat(fullPath);
 
       if (lstat.isSymbolicLink()) {
+        if (ignored && !ignoreHasNegations) {
+          continue;
+        }
         let targetReal: string;
         try {
           targetReal = await fs.realpath(fullPath);
         } catch {
+          if (ignored) {
+            continue;
+          }
           if (escapingPolicy === "skip") {
             skippedSymlinks.push(relPosix);
             continue;
@@ -129,6 +295,9 @@ export async function packDirectoryToTarGz(
         }
 
         if (!isWithinRoot(rootReal, targetReal)) {
+          if (ignored) {
+            continue;
+          }
           if (escapingPolicy === "skip") {
             skippedSymlinks.push(relPosix);
             continue;
@@ -140,76 +309,45 @@ export async function packDirectoryToTarGz(
 
         const targetStat = await fs.stat(targetReal);
         if (targetStat.isFile()) {
-          await appendFile(targetReal, relPosix, targetStat);
+          if (!ignored) {
+            await appendFile(targetReal, relPosix, targetStat, pendingDirs);
+          }
         } else if (targetStat.isDirectory()) {
-          chunks.push(
-            buildUstarHeader({
-              posixPath: `${relPosix}/`,
-              size: 0,
-              mode: targetStat.mode || 0o755,
-              mtimeSec: Math.floor(targetStat.mtimeMs / 1000),
-              typeFlag: "5",
-            }),
+          await enterDirectory(
+            targetReal,
+            targetReal,
+            relPosix,
+            targetStat,
+            ignored,
+            ancestors,
+            pendingDirs,
           );
-          await walk(targetReal, relPosix);
         }
         continue;
       }
 
       if (lstat.isDirectory()) {
-        chunks.push(
-          buildUstarHeader({
-            posixPath: `${relPosix}/`,
-            size: 0,
-            mode: lstat.mode || 0o755,
-            mtimeSec: Math.floor(lstat.mtimeMs / 1000),
-            typeFlag: "5",
-          }),
-        );
-        await walk(fullPath, relPosix);
-      } else if (lstat.isFile()) {
-        await appendFile(fullPath, relPosix, lstat);
+        const dirReal = await fs.realpath(fullPath);
+        await enterDirectory(fullPath, dirReal, relPosix, lstat, ignored, ancestors, pendingDirs);
+      } else if (lstat.isFile() && !ignored) {
+        await appendFile(fullPath, relPosix, lstat, pendingDirs);
       }
     }
   }
 
-  async function appendFile(
-    diskPath: string,
-    relPosix: string,
-    stat: { readonly size: number; readonly mode: number; readonly mtimeMs: number },
-  ): Promise<void> {
-    unpackedBytes += stat.size;
-    if (unpackedBytes > maxUnpackedBytes) {
-      throw new ValidationError(
-        `Unpacked archive size (${unpackedBytes} bytes) exceeds limit of ${maxUnpackedBytes} bytes`,
-      );
-    }
-
-    const content = await fs.readFile(diskPath);
-    chunks.push(
-      buildUstarHeader({
-        posixPath: relPosix,
-        size: content.byteLength,
-        mode: stat.mode || 0o644,
-        mtimeSec: Math.floor(stat.mtimeMs / 1000),
-        typeFlag: "0",
-      }),
-    );
-    chunks.push(content);
-    const remainder = content.byteLength % 512;
-    if (remainder !== 0) {
-      chunks.push(Buffer.alloc(512 - remainder, 0));
-    }
-    fileCount += 1;
+  try {
+    await walk(rootReal, "", new Set([rootReal]), []);
+    // POSIX tar EOF marker: two 512-byte zero blocks
+    await writeChunk(Buffer.alloc(1024, 0));
+    gzip.end();
+    await gzipDone;
+  } catch (err) {
+    gzip.destroy();
+    throw err;
   }
 
-  await walk(rootReal, "");
-  // POSIX tar EOF marker: two 512-byte zero blocks
-  chunks.push(Buffer.alloc(1024, 0));
-
-  const tarBuffer = Buffer.concat(chunks);
-  const gzBuffer = zlib.gzipSync(tarBuffer);
-  const sha256 = crypto.createHash("sha256").update(gzBuffer).digest("hex");
+  const gzBuffer = Buffer.concat(gzChunks);
+  const sha256 = sha256Hash.digest("hex");
 
   return {
     gzipped: new Uint8Array(gzBuffer.buffer, gzBuffer.byteOffset, gzBuffer.byteLength),

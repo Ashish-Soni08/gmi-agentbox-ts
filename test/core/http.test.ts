@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  ApiError,
   HttpTransport,
   NotSupportedError,
+  RequestCanceledError,
   TransportError,
+  ValidationError,
   parseSandboxV2Error,
   type TelemetryEvent,
 } from "../../src/index.js";
@@ -247,5 +250,185 @@ describe("HttpTransport", () => {
       }),
     ).rejects.toThrow(TransportError);
     expect(calls).toBe(1);
+  });
+
+  it("never retries DELETE or non-idempotent POST on post-write socket drop (UND_ERR_SOCKET)", async () => {
+    let deleteHits = 0;
+    let postHits = 0;
+    const server = await startMockServer((req, res) => {
+      if (req.method === "DELETE") deleteHits += 1;
+      if (req.method === "POST") postHits += 1;
+      res.socket?.destroy();
+    });
+
+    try {
+      const transport = new HttpTransport({
+        errorParser: parseSandboxV2Error,
+        maxRetries: 2,
+        sleep: async () => {},
+      });
+
+      await expect(
+        transport.request({ method: "DELETE", url: `${server.url}/sandboxes/sb-1` }),
+      ).rejects.toThrow(TransportError);
+      expect(deleteHits).toBe(1);
+
+      await expect(
+        transport.request({
+          method: "POST",
+          url: `${server.url}/templates/tpl-1/builds`,
+          json: { source: { type: "image", image: "alpine" } },
+        }),
+      ).rejects.toThrow(TransportError);
+      expect(postHits).toBe(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("classifies UND_ERR_CONNECT_TIMEOUT as connect phase even when message contains timeout", async () => {
+    let calls = 0;
+    const transport = new HttpTransport({
+      errorParser: parseSandboxV2Error,
+      maxRetries: 2,
+      sleep: async () => {},
+      fetch: async () => {
+        calls += 1;
+        if (calls === 1) {
+          const cause = Object.assign(new Error("Connect Timeout Error"), {
+            code: "UND_ERR_CONNECT_TIMEOUT",
+          });
+          throw new TypeError("fetch failed (connect timeout)", { cause });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    const resp = await transport.request({
+      method: "DELETE",
+      url: "https://console.gmicloud.ai/api/v2/sandboxes/sb-1",
+    });
+    expect(resp.status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  it("never retries HTTP 431, 451, or 499 even when retryOnHttpStatus returns true", async () => {
+    for (const status of [431, 451, 499]) {
+      let attempts = 0;
+      const events: TelemetryEvent[] = [];
+      const server = await startMockServer((_req, res) => {
+        attempts += 1;
+        sendJson(res, status, { code: `Err.${status}`, message: "non-retryable" });
+      });
+
+      try {
+        const transport = new HttpTransport({
+          errorParser: parseSandboxV2Error,
+          maxRetries: 2,
+          sleep: async () => {},
+          retryOnHttpStatus: () => true,
+          onTelemetry: (e) => events.push(e),
+        });
+        const expectedErr = status === 499 ? RequestCanceledError : ApiError;
+        await expect(
+          transport.request({ method: "GET", url: `${server.url}/test` }),
+        ).rejects.toThrow(expectedErr);
+        expect(attempts).toBe(1);
+        // No double emission of request_end + request_error on HTTP error
+        expect(events.filter((e) => e.type === "request_end")).toHaveLength(0);
+        expect(events.filter((e) => e.type === "request_error")).toHaveLength(1);
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  it("throws ValidationError directly without retrying on CR/LF header or idempotencyKey injection", async () => {
+    let fetchCalls = 0;
+    const transport = new HttpTransport({
+      errorParser: parseSandboxV2Error,
+      maxRetries: 2,
+      sleep: async () => {},
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response("ok");
+      },
+    });
+
+    await expect(
+      transport.request({
+        method: "POST",
+        url: "https://console.gmicloud.ai/api/v2/sandboxes",
+        idempotencyKey: "bad\r\nX-Injected: 1",
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    await expect(
+      transport.request({
+        method: "GET",
+        url: "https://console.gmicloud.ai/api/v2/files",
+        headers: { Range: "bytes=0-1\r\nEvil: 1" },
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    expect(fetchCalls).toBe(0);
+  });
+
+  it("never retries deterministic URL or MAX_REDIRECTS policy errors even with maxRetries > 0", async () => {
+    const server = await startMockServer((req, res) => {
+      const n = Number(req.query.get("n") ?? "0");
+      res.statusCode = 302;
+      res.setHeader("location", `/hop?n=${n + 1}`);
+      res.end();
+    });
+
+    try {
+      const transport = new HttpTransport({
+        errorParser: parseSandboxV2Error,
+        maxRetries: 2,
+        sleep: async () => {},
+      });
+      await expect(
+        transport.request({ method: "GET", url: `${server.url}/hop?n=0` }),
+      ).rejects.toSatisfy((err: unknown) => err instanceof TransportError && err.phase === null);
+      // Exactly 6 hops (initial + 5 redirects), NOT 18 across 3 retry attempts
+      expect(server.requests.length).toBe(6);
+
+      await expect(
+        transport.request({ method: "GET", url: "ftp://example.com/resource" }),
+      ).rejects.toSatisfy((err: unknown) => err instanceof TransportError && err.phase === null);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("preserves path and existing query params when appending options.query and keeps empty metadata filters", async () => {
+    const server = await startMockServer((req, res) => {
+      sendJson(res, 200, { url: req.url });
+    });
+
+    try {
+      const transport = new HttpTransport({ errorParser: parseSandboxV2Error });
+
+      const r1 = await transport.request({
+        method: "GET",
+        url: `${server.url}/items`,
+        query: { b: "2", "metadata[env]": "" },
+      });
+      expect(JSON.parse(new TextDecoder().decode(r1.body))).toEqual({
+        url: "/items?b=2&metadata%5Benv%5D=",
+      });
+
+      const r2 = await transport.request({
+        method: "GET",
+        url: `${server.url}/items?a=1`,
+        query: { b: "2" },
+      });
+      expect(JSON.parse(new TextDecoder().decode(r2.body))).toEqual({
+        url: "/items?a=1&b=2",
+      });
+    } finally {
+      await server.close();
+    }
   });
 });

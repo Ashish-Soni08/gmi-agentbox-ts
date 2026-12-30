@@ -9,7 +9,8 @@ import type {
 } from "../core/brands.js";
 import type { FetchLike, TelemetryEvent } from "../core/http.js";
 import type { SseEvent } from "../core/sse.js";
-import type { WebSocketConstructor } from "../sandbox/types.js";
+import type { WebSocketConstructor } from "../core/websocket.js";
+export type { WebSocketConstructor, WebSocketLike } from "../core/websocket.js";
 
 export type AgentRuntime = "sandbox" | "container";
 

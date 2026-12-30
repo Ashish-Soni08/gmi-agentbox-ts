@@ -1,7 +1,7 @@
 import { ValidationError } from "../core/errors.js";
-import { buildUrl, type QueryParams } from "../core/http.js";
+import type { QueryParams } from "../core/http.js";
 import { decodeProductCatalogList, decodeQuotaUsage } from "./decoders.js";
-import type { ControlPlaneDeps } from "./snapshots.js";
+import type { ControlPlaneDeps } from "./deps.js";
 import type {
   ListProductsInput,
   ProductCatalogItem,
@@ -28,10 +28,8 @@ export class ProductCatalogCollection {
       idc_name: idcName,
       include_unavailable: input?.includeUnavailable,
     };
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/products", query),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", "/products", {
+      query,
       signal: input?.signal,
     });
     return decodeProductCatalogList(resp.body);
@@ -46,10 +44,7 @@ export class QuotaCollection {
   }
 
   async get(options?: RequestOptions): Promise<QuotaUsage> {
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/quota-usage"),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", "/quota-usage", {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });

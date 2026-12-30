@@ -24,6 +24,8 @@ import {
   asOptionalStringRecord,
   asRecord,
   asString,
+  decodeBrand,
+  decodeOptionalBrand,
   parseJsonBytes,
 } from "../core/decode.js";
 import { ProtocolError } from "../core/errors.js";
@@ -55,6 +57,7 @@ import {
   type SandboxPauseInfo,
   type SandboxRecord,
   type SandboxResources,
+  type SandboxState,
   type SetTimeoutResult,
   type ShellControlResult,
   type ShellLaunchResult,
@@ -86,9 +89,10 @@ export function decodePage<T>(
 ): Page<T> {
   const root = asRecord(parseJsonBytes(body, context), context);
   const requestId = asOptionalString(root["request_id"], `${context}.request_id`);
-  const rawItems = root["items"] === null || root["items"] === undefined
-    ? []
-    : asArray(root["items"], `${context}.items`);
+  const rawItems =
+    root["items"] === null || root["items"] === undefined
+      ? []
+      : asArray(root["items"], `${context}.items`);
   const items = rawItems.map((item, idx) => decodeItem(item, `${context}.items[${idx}]`));
   const total = asOptionalNumber(root["total"], `${context}.total`) ?? items.length;
   const page = asOptionalNumber(root["page"], `${context}.page`) ?? 1;
@@ -177,19 +181,23 @@ function decodeEgress(raw: unknown, path: string): SandboxEgressPolicy | undefin
   };
 }
 
-export function decodeSandboxRecord(raw: unknown, path: string): SandboxRecord {
+export function decodeSandboxRecord(
+  raw: unknown,
+  path: string,
+  fallbackState?: SandboxState,
+): SandboxRecord {
   const rec = asRecord(raw, path);
-  const id = asSandboxId(asString(rec["id"], `${path}.id`));
-  const sandboxKeyRaw = asOptionalString(rec["sandbox_key"], `${path}.sandbox_key`);
-  const templateIdRaw = asOptionalString(rec["template_id"], `${path}.template_id`);
-  const snapshotIdRaw = asOptionalString(rec["snapshot_id"], `${path}.snapshot_id`);
-  const state = asOptionalEnum(rec["state"], SANDBOX_CONTROL_STATES, `${path}.state`) ?? "provisioning";
+  const id = decodeBrand(rec["id"], `${path}.id`, asSandboxId);
+  const state =
+    fallbackState !== undefined
+      ? (asOptionalEnum(rec["state"], SANDBOX_CONTROL_STATES, `${path}.state`) ?? fallbackState)
+      : asEnum(rec["state"], SANDBOX_CONTROL_STATES, `${path}.state`);
 
   return {
     id,
-    sandboxKey: sandboxKeyRaw && sandboxKeyRaw.length > 0 ? asSandboxKey(sandboxKeyRaw) : undefined,
-    templateId: templateIdRaw && templateIdRaw.length > 0 ? asTemplateId(templateIdRaw) : undefined,
-    snapshotId: snapshotIdRaw && snapshotIdRaw.length > 0 ? asSnapshotId(snapshotIdRaw) : undefined,
+    sandboxKey: decodeOptionalBrand(rec["sandbox_key"], `${path}.sandbox_key`, asSandboxKey),
+    templateId: decodeOptionalBrand(rec["template_id"], `${path}.template_id`, asTemplateId),
+    snapshotId: decodeOptionalBrand(rec["snapshot_id"], `${path}.snapshot_id`, asSnapshotId),
     idcName: asOptionalString(rec["idc_name"], `${path}.idc_name`),
     state,
     product: asOptionalString(rec["product"], `${path}.product`),
@@ -223,10 +231,15 @@ export function decodeCreateOrConnectResult(
   const rec = asRecord(data, `${context}.data`);
   const record = decodeSandboxRecord(rec, `${context}.data`);
 
-  const sandboxKey = asSandboxKey(asString(rec["sandbox_key"], `${context}.data.sandbox_key`));
+  const sandboxKey = decodeBrand(rec["sandbox_key"], `${context}.data.sandbox_key`, asSandboxKey);
   const domain = asString(rec["domain"], `${context}.data.domain`);
-  const accessToken = asDataPlaneToken(
-    asString(rec["sandbox_access_token"], `${context}.data.sandbox_access_token`),
+  if (domain.trim().length === 0) {
+    throw new ProtocolError(`Expected non-empty string at ${context}.data.domain`);
+  }
+  const accessToken = decodeBrand(
+    rec["sandbox_access_token"],
+    `${context}.data.sandbox_access_token`,
+    asDataPlaneToken,
   );
   const trafficAccessToken =
     asOptionalString(rec["traffic_access_token"], `${context}.data.traffic_access_token`) ?? "";
@@ -246,7 +259,7 @@ export function decodeSetTimeoutResult(body: Uint8Array): SetTimeoutResult {
   const { data, requestId } = unwrapEnvelope(body, "setSandboxTimeout");
   const rec = asRecord(data, "setSandboxTimeout.data");
   return {
-    id: asSandboxId(asString(rec["id"], "setSandboxTimeout.data.id")),
+    id: decodeBrand(rec["id"], "setSandboxTimeout.data.id", asSandboxId),
     oldEndAt: asOptionalString(rec["old_end_at"], "setSandboxTimeout.data.old_end_at"),
     newEndAt: asOptionalString(rec["new_end_at"], "setSandboxTimeout.data.new_end_at"),
     requestId,
@@ -271,8 +284,11 @@ export function decodeEgressActionResult(body: Uint8Array): EgressActionResult {
 
 export function decodeExecution(body: Uint8Array, statusCode: number): ExecutionData {
   const rec = asRecord(parseJsonBytes(body, "sandboxExecution"), "sandboxExecution");
-  const executionId = asExecutionId(asString(rec["execution_id"], "sandboxExecution.execution_id"));
-  const sandboxIdRaw = asOptionalString(rec["sandbox_id"], "sandboxExecution.sandbox_id");
+  const executionId = decodeBrand(
+    rec["execution_id"],
+    "sandboxExecution.execution_id",
+    asExecutionId,
+  );
   const status = asEnum(rec["status"], SANDBOX_EXEC_STATUSES, "sandboxExecution.status");
   const requestId = asOptionalString(rec["request_id"], "sandboxExecution.request_id");
   const terminationReason = asOptionalString(
@@ -293,7 +309,7 @@ export function decodeExecution(body: Uint8Array, statusCode: number): Execution
 
   const base = {
     executionId,
-    sandboxId: sandboxIdRaw && sandboxIdRaw.length > 0 ? asSandboxId(sandboxIdRaw) : undefined,
+    sandboxId: decodeOptionalBrand(rec["sandbox_id"], "sandboxExecution.sandbox_id", asSandboxId),
     requestId,
     terminationReason,
     failureReason,
@@ -335,10 +351,13 @@ export function decodeFileUploadEntries(body: Uint8Array): readonly FileUploadEn
 
 export function decodeShellLaunch(body: Uint8Array, statusCode: number): ShellLaunchResult {
   const rec = asRecord(parseJsonBytes(body, "launchSandboxShell"), "launchSandboxShell");
-  const keyRaw = asOptionalString(rec["sandbox_key"], "launchSandboxShell.sandbox_key");
   return {
     requestId: asOptionalString(rec["request_id"], "launchSandboxShell.request_id"),
-    sandboxKey: keyRaw && keyRaw.length > 0 ? asSandboxKey(keyRaw) : undefined,
+    sandboxKey: decodeOptionalBrand(
+      rec["sandbox_key"],
+      "launchSandboxShell.sandbox_key",
+      asSandboxKey,
+    ),
     status: asEnum(rec["status"], SANDBOX_SHELL_STATUSES, "launchSandboxShell.status"),
     connectUrl: asOptionalString(rec["connect_url"], "launchSandboxShell.connect_url"),
     code: asOptionalString(rec["code"], "launchSandboxShell.code"),
@@ -348,38 +367,42 @@ export function decodeShellLaunch(body: Uint8Array, statusCode: number): ShellLa
 
 export function decodeShellControl(body: Uint8Array): ShellControlResult {
   const rec = asRecord(parseJsonBytes(body, "controlSandboxShell"), "controlSandboxShell");
-  const keyRaw = asOptionalString(rec["sandbox_key"], "controlSandboxShell.sandbox_key");
   return {
     requestId: asOptionalString(rec["request_id"], "controlSandboxShell.request_id"),
-    sandboxKey: keyRaw && keyRaw.length > 0 ? asSandboxKey(keyRaw) : undefined,
+    sandboxKey: decodeOptionalBrand(
+      rec["sandbox_key"],
+      "controlSandboxShell.sandbox_key",
+      asSandboxKey,
+    ),
     status: asEnum(rec["status"], SANDBOX_SHELL_STATUSES, "controlSandboxShell.status"),
   };
 }
 
 export function decodeSnapshotRecord(raw: unknown, path: string): SnapshotRecord {
   const rec = asRecord(raw, path);
-  const idRaw = asOptionalString(rec["snapshot_id"], `${path}.snapshot_id`) ??
-    asString(rec["id"], `${path}.id`);
-  const sourceSandboxRaw = asOptionalString(rec["source_sandbox_id"], `${path}.source_sandbox_id`);
-  const sourceTemplateRaw = asOptionalString(
-    rec["source_template_id"],
-    `${path}.source_template_id`,
-  );
-  const sourceBuildRaw = asOptionalString(rec["source_build_id"], `${path}.source_build_id`);
+  const idRaw = rec["snapshot_id"] ?? rec["id"];
+  const idPath = rec["snapshot_id"] !== undefined ? `${path}.snapshot_id` : `${path}.id`;
 
   return {
-    id: asSnapshotId(idRaw),
+    id: decodeBrand(idRaw, idPath, asSnapshotId),
     idcName: asOptionalString(rec["idc_name"], `${path}.idc_name`),
     name: asOptionalString(rec["name"], `${path}.name`) ?? "",
     status: asEnum(rec["status"], SANDBOX_SNAPSHOT_STATUSES, `${path}.status`),
-    sourceSandboxId:
-      sourceSandboxRaw && sourceSandboxRaw.length > 0 ? asSandboxId(sourceSandboxRaw) : undefined,
-    sourceTemplateId:
-      sourceTemplateRaw && sourceTemplateRaw.length > 0
-        ? asTemplateId(sourceTemplateRaw)
-        : undefined,
-    sourceBuildId:
-      sourceBuildRaw && sourceBuildRaw.length > 0 ? asBuildId(sourceBuildRaw) : undefined,
+    sourceSandboxId: decodeOptionalBrand(
+      rec["source_sandbox_id"],
+      `${path}.source_sandbox_id`,
+      asSandboxId,
+    ),
+    sourceTemplateId: decodeOptionalBrand(
+      rec["source_template_id"],
+      `${path}.source_template_id`,
+      asTemplateId,
+    ),
+    sourceBuildId: decodeOptionalBrand(
+      rec["source_build_id"],
+      `${path}.source_build_id`,
+      asBuildId,
+    ),
     vcpu: asOptionalNumber(rec["vcpu"], `${path}.vcpu`),
     ramMb: asOptionalNumber(rec["ram_mb"], `${path}.ram_mb`),
     diskSizeMb: asOptionalNumber(rec["disk_size_mb"], `${path}.disk_size_mb`),
@@ -397,12 +420,10 @@ export function decodeSnapshotRecord(raw: unknown, path: string): SnapshotRecord
 
 export function decodeTemplateRecord(raw: unknown, path: string): TemplateRecord {
   const rec = asRecord(raw, path);
-  const currentBuildRaw = asOptionalString(rec["current_build_id"], `${path}.current_build_id`);
-  const latestBuildRaw = asOptionalString(rec["latest_build_id"], `${path}.latest_build_id`);
   const resRaw = asOptionalRecord(rec["resources"], `${path}.resources`);
 
   return {
-    id: asTemplateId(asString(rec["id"], `${path}.id`)),
+    id: decodeBrand(rec["id"], `${path}.id`, asTemplateId),
     name: asString(rec["name"], `${path}.name`),
     idcName: asOptionalString(rec["idc_name"], `${path}.idc_name`),
     status: asOptionalString(rec["status"], `${path}.status`),
@@ -413,10 +434,16 @@ export function decodeTemplateRecord(raw: unknown, path: string): TemplateRecord
     productName: asOptionalString(rec["product_name"], `${path}.product_name`),
     resources: resRaw ? decodeEffectiveResources(resRaw, `${path}.resources`) : undefined,
     labels: asOptionalStringRecord(rec["labels"], `${path}.labels`),
-    currentBuildId:
-      currentBuildRaw && currentBuildRaw.length > 0 ? asBuildId(currentBuildRaw) : undefined,
-    latestBuildId:
-      latestBuildRaw && latestBuildRaw.length > 0 ? asBuildId(latestBuildRaw) : undefined,
+    currentBuildId: decodeOptionalBrand(
+      rec["current_build_id"],
+      `${path}.current_build_id`,
+      asBuildId,
+    ),
+    latestBuildId: decodeOptionalBrand(
+      rec["latest_build_id"],
+      `${path}.latest_build_id`,
+      asBuildId,
+    ),
     latestBuildStatus: asOptionalEnum(
       rec["latest_build_status"],
       BUILD_STATUSES,
@@ -432,10 +459,9 @@ export function decodeTemplateRecord(raw: unknown, path: string): TemplateRecord
 export function decodeTemplateMutation(body: Uint8Array, context: string): TemplateMutationResult {
   const { data, requestId } = unwrapEnvelope(body, context);
   const rec = asRecord(data, `${context}.data`);
-  const buildIdRaw = asOptionalString(rec["build_id"], `${context}.data.build_id`);
   return {
-    id: asTemplateId(asString(rec["id"], `${context}.data.id`)),
-    buildId: buildIdRaw && buildIdRaw.length > 0 ? asBuildId(buildIdRaw) : undefined,
+    id: decodeBrand(rec["id"], `${context}.data.id`, asTemplateId),
+    buildId: decodeOptionalBrand(rec["build_id"], `${context}.data.build_id`, asBuildId),
     status: asOptionalEnum(rec["status"], BUILD_STATUSES, `${context}.data.status`),
     requestId,
   };
@@ -454,8 +480,8 @@ export function decodeTemplateBuildRecord(raw: unknown, path: string): TemplateB
   const rec = asRecord(raw, path);
   const resRaw = asOptionalRecord(rec["resources"], `${path}.resources`);
   return {
-    id: asBuildId(asString(rec["id"], `${path}.id`)),
-    templateId: asTemplateId(asString(rec["template_id"], `${path}.template_id`)),
+    id: decodeBrand(rec["id"], `${path}.id`, asBuildId),
+    templateId: decodeBrand(rec["template_id"], `${path}.template_id`, asTemplateId),
     trigger: asOptionalEnum(rec["trigger"], BUILD_TRIGGERS, `${path}.trigger`),
     status: asEnum(rec["status"], BUILD_STATUSES, `${path}.status`),
     artifactState: asOptionalEnum(rec["artifact_state"], ARTIFACT_STATES, `${path}.artifact_state`),
@@ -477,9 +503,10 @@ export function decodeTemplateBuildRecord(raw: unknown, path: string): TemplateB
 export function decodeBuildLogPage(body: Uint8Array): BuildLogPage {
   const { data, requestId } = unwrapEnvelope(body, "getTemplateBuildLogs");
   const rec = asRecord(data, "getTemplateBuildLogs.data");
-  const rawEntries = rec["entries"] === null || rec["entries"] === undefined
-    ? []
-    : asArray(rec["entries"], "getTemplateBuildLogs.data.entries");
+  const rawEntries =
+    rec["entries"] === null || rec["entries"] === undefined
+      ? []
+      : asArray(rec["entries"], "getTemplateBuildLogs.data.entries");
   const entries: BuildLogEntry[] = rawEntries.map((item, idx) => {
     const entry = asRecord(item, `getTemplateBuildLogs.data.entries[${idx}]`);
     return {
@@ -505,7 +532,7 @@ export function decodeTemplateFileUpload(body: Uint8Array): TemplateFileUpload {
   const rec = asRecord(data, "createTemplateFile.data");
   const uploadRec = asRecord(rec["upload"], "createTemplateFile.data.upload");
   return {
-    id: asTemplateFileId(asString(rec["id"], "createTemplateFile.data.id")),
+    id: decodeBrand(rec["id"], "createTemplateFile.data.id", asTemplateFileId),
     state: asString(rec["state"], "createTemplateFile.data.state"),
     statusUrl: asOptionalString(rec["status_url"], "createTemplateFile.data.status_url"),
     upload: {
@@ -524,7 +551,7 @@ export function decodeTemplateFileRecord(body: Uint8Array): TemplateFileRecord {
   const { data } = unwrapEnvelope(body, "getTemplateFile");
   const rec = asRecord(data, "getTemplateFile.data");
   return {
-    id: asTemplateFileId(asString(rec["id"], "getTemplateFile.data.id")),
+    id: decodeBrand(rec["id"], "getTemplateFile.data.id", asTemplateFileId),
     name: asOptionalString(rec["name"], "getTemplateFile.data.name"),
     state: asString(rec["state"], "getTemplateFile.data.state"),
     sizeBytes: asOptionalNumber(rec["size_bytes"], "getTemplateFile.data.size_bytes"),
@@ -564,9 +591,10 @@ export function decodeProductCatalogList(body: Uint8Array): readonly ProductCata
 export function decodeQuotaUsage(body: Uint8Array): QuotaUsage {
   const { data, requestId } = unwrapEnvelope(body, "getQuotaUsage");
   const rec = asRecord(data, "getQuotaUsage.data");
-  const rawItems = rec["items"] === null || rec["items"] === undefined
-    ? []
-    : asArray(rec["items"], "getQuotaUsage.data.items");
+  const rawItems =
+    rec["items"] === null || rec["items"] === undefined
+      ? []
+      : asArray(rec["items"], "getQuotaUsage.data.items");
   const items: QuotaUsageItem[] = rawItems.map((item, idx) => {
     const entry = asRecord(item, `getQuotaUsage.data.items[${idx}]`);
     return {

@@ -1,20 +1,13 @@
-import { buildUrl, type HttpTransport, type QueryParams } from "../core/http.js";
+import type { QueryParams } from "../core/http.js";
+import type { PlaneClient } from "../core/plane.js";
 import { decodeIdcList, decodeProductList } from "./decoders.js";
 import type { AgentBoxProduct, Idc } from "./types.js";
 
-export interface AgentBoxDeps {
-  readonly transport: HttpTransport;
-  readonly baseUrl: string;
-  readonly authHeaders: () => Record<string, string>;
-  readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
-  readonly now?: (() => number) | undefined;
-}
-
 export class IdcCollection {
-  private readonly deps: AgentBoxDeps;
+  private readonly plane: PlaneClient;
 
-  constructor(deps: AgentBoxDeps) {
-    this.deps = deps;
+  constructor(plane: PlaneClient) {
+    this.plane = plane;
   }
 
   async list(params?: {
@@ -22,10 +15,8 @@ export class IdcCollection {
     readonly signal?: AbortSignal | undefined;
   }): Promise<readonly Idc[]> {
     const query: QueryParams = { runtime: params?.runtime };
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/idcs", query),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", "/idcs", {
+      query,
       signal: params?.signal,
     });
     return decodeIdcList(resp.body);
@@ -33,10 +24,10 @@ export class IdcCollection {
 }
 
 export class ProductCollection {
-  private readonly deps: AgentBoxDeps;
+  private readonly plane: PlaneClient;
 
-  constructor(deps: AgentBoxDeps) {
-    this.deps = deps;
+  constructor(plane: PlaneClient) {
+    this.plane = plane;
   }
 
   async list(params?: {
@@ -48,10 +39,8 @@ export class ProductCollection {
       idc_name: params?.idcName,
       runtime: params?.runtime,
     };
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/products", query),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", "/products", {
+      query,
       signal: params?.signal,
     });
     return decodeProductList(resp.body);

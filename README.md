@@ -77,8 +77,8 @@ const output = await withSandbox(
       waitTimeoutSeconds: 25,
     });
 
-    if (exec.data.status === "succeeded") {
-      return exec.data.stdout;
+    if (exec.status === "succeeded") {
+      return exec.stdout;
     }
     throw new Error(`Command failed with status=${exec.status}`);
   },

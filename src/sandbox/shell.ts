@@ -1,49 +1,26 @@
-import { TransportError, ValidationError } from "../core/errors.js";
-import { buildUrl, type HttpTransport } from "../core/http.js";
 import { assertPositiveInteger } from "../core/validation.js";
-import type { DataPlaneDeps } from "./commands.js";
+import {
+  connectWebSocket,
+  ManagedWebSocket,
+  resolveSameOriginWebSocketUrl,
+  type WebSocketLike,
+} from "../core/websocket.js";
 import { decodeShellControl, decodeShellLaunch } from "./decoders.js";
+import type { DataPlaneDeps } from "./deps.js";
 import type {
-  DataPlaneConnection,
   RequestOptions,
   ShellAttachOptions,
   ShellControlInput,
   ShellControlResult,
   ShellLaunchResult,
-  WebSocketConstructor,
-  WebSocketLike,
 } from "./types.js";
 
 export class SandboxShellSession {
-  private readonly socket: WebSocketLike;
-  private readonly dataListeners = new Set<(chunk: Uint8Array) => void>();
-  private readonly closeListeners = new Set<(code: number, reason: string) => void>();
-  private readonly errorListeners = new Set<(error: unknown) => void>();
+  private readonly socket: ManagedWebSocket;
 
-  constructor(socket: WebSocketLike) {
-    this.socket = socket;
-    this.socket.binaryType = "arraybuffer";
-
-    this.socket.addEventListener("message", (rawEvent: unknown) => {
-      const evt = rawEvent as { data?: unknown };
-      if (evt.data instanceof ArrayBuffer) {
-        const bytes = new Uint8Array(evt.data);
-        for (const fn of this.dataListeners) fn(bytes);
-      } else if (evt.data instanceof Uint8Array) {
-        for (const fn of this.dataListeners) fn(evt.data);
-      }
-    });
-
-    this.socket.addEventListener("close", (rawEvent: unknown) => {
-      const evt = rawEvent as { code?: number; reason?: string };
-      const code = typeof evt.code === "number" ? evt.code : 1000;
-      const reason = typeof evt.reason === "string" ? evt.reason : "";
-      for (const fn of this.closeListeners) fn(code, reason);
-    });
-
-    this.socket.addEventListener("error", (rawEvent: unknown) => {
-      for (const fn of this.errorListeners) fn(rawEvent);
-    });
+  constructor(socket: ManagedWebSocket | WebSocketLike) {
+    this.socket =
+      socket instanceof ManagedWebSocket ? socket : new ManagedWebSocket(socket, "arraybuffer");
   }
 
   /**
@@ -55,18 +32,21 @@ export class SandboxShellSession {
   }
 
   onData(listener: (chunk: Uint8Array) => void): () => void {
-    this.dataListeners.add(listener);
-    return () => this.dataListeners.delete(listener);
+    return this.socket.onMessage((data) => {
+      if (data instanceof ArrayBuffer) {
+        listener(new Uint8Array(data));
+      } else if (data instanceof Uint8Array) {
+        listener(data);
+      }
+    });
   }
 
   onClose(listener: (code: number, reason: string) => void): () => void {
-    this.closeListeners.add(listener);
-    return () => this.closeListeners.delete(listener);
+    return this.socket.onClose(listener);
   }
 
   onError(listener: (error: unknown) => void): () => void {
-    this.errorListeners.add(listener);
-    return () => this.errorListeners.delete(listener);
+    return this.socket.onError(listener);
   }
 
   close(code?: number, reason?: string): void {
@@ -75,26 +55,14 @@ export class SandboxShellSession {
 }
 
 export class SandboxShell {
-  private readonly transport: HttpTransport;
-  private readonly connection: DataPlaneConnection;
+  private readonly deps: DataPlaneDeps;
 
   constructor(deps: DataPlaneDeps) {
-    this.transport = deps.transport;
-    this.connection = deps.connection;
-  }
-
-  private dpHeaders(): Record<string, string> {
-    return {
-      Accept: "application/json",
-      "X-Access-Token": this.connection.accessToken,
-    };
+    this.deps = deps;
   }
 
   async launch(options?: RequestOptions): Promise<ShellLaunchResult> {
-    const resp = await this.transport.request({
-      method: "POST",
-      url: buildUrl(this.connection.dataPlaneUrl, "/shell"),
-      headers: this.dpHeaders(),
+    const resp = await this.deps.plane.request("POST", "/shell", {
       json: {},
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
@@ -113,10 +81,7 @@ export class SandboxShell {
         ? { action: "resize", cols: input.cols, rows: input.rows }
         : { action: "close" };
 
-    const resp = await this.transport.request({
-      method: "POST",
-      url: buildUrl(this.connection.dataPlaneUrl, "/shell/control"),
-      headers: this.dpHeaders(),
+    const resp = await this.deps.plane.request("POST", "/shell/control", {
       json: body,
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
@@ -137,62 +102,23 @@ export class SandboxShell {
 
   /**
    * Zero-dependency WebSocket adapter for attaching to the Sandbox v2 binary-frame PTY shell.
-   * Pass a custom `WebSocket` constructor (e.g. `ws` or a test double) that supports custom headers,
-   * or rely on a runtime WebSocket supporting `{ headers: { "X-Access-Token": ... } }`.
+   * Enforces same-origin and matching TLS scheme before attaching `X-Access-Token`.
    */
   async attach(options?: ShellAttachOptions): Promise<SandboxShellSession> {
     const connectPath = options?.connectUrl ?? "/shell/connect";
-    const httpUrl = new URL(connectPath, `${this.connection.dataPlaneUrl}/`);
-    httpUrl.protocol = httpUrl.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = httpUrl.toString();
+    const wsUrl = resolveSameOriginWebSocketUrl(this.deps.connection.dataPlaneUrl, connectPath);
 
-    const WsCtor =
-      options?.WebSocket ??
-      (globalThis as unknown as { WebSocket?: WebSocketConstructor }).WebSocket;
-    if (!WsCtor) {
-      throw new ValidationError(
-        "No WebSocket constructor available; pass { WebSocket } (e.g. from the 'ws' package) to shell.attach()",
-      );
-    }
-
-    const socket = new WsCtor(wsUrl, {
+    const managed = await connectWebSocket({
+      url: wsUrl,
       headers: {
-        "X-Access-Token": this.connection.accessToken,
+        "X-Access-Token": this.deps.connection.accessToken,
       },
+      binaryType: "arraybuffer",
+      WebSocket: options?.WebSocket,
+      signal: options?.signal,
+      label: "shell.attach()",
     });
 
-    await new Promise<void>((resolve, reject) => {
-      if (options?.signal?.aborted) {
-        socket.close();
-        reject(new TransportError("Shell attach aborted", { phase: "connect", cause: options.signal.reason }));
-        return;
-      }
-
-      const cleanup = (): void => {
-        socket.removeEventListener("open", onOpen);
-        socket.removeEventListener("error", onError);
-        options?.signal?.removeEventListener("abort", onAbort);
-      };
-
-      const onOpen = (): void => {
-        cleanup();
-        resolve();
-      };
-      const onError = (err: unknown): void => {
-        cleanup();
-        reject(new TransportError("WebSocket shell connection failed", { phase: "connect", cause: err }));
-      };
-      const onAbort = (): void => {
-        cleanup();
-        socket.close();
-        reject(new TransportError("Shell attach aborted", { phase: "connect", cause: options?.signal?.reason }));
-      };
-
-      socket.addEventListener("open", onOpen);
-      socket.addEventListener("error", onError);
-      options?.signal?.addEventListener("abort", onAbort, { once: true });
-    });
-
-    return new SandboxShellSession(socket);
+    return new SandboxShellSession(managed);
   }
 }

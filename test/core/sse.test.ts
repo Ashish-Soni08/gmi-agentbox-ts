@@ -66,4 +66,45 @@ describe("parseSseStream", () => {
     ).rejects.toThrow(TransportError);
     expect(received).toHaveLength(1);
   });
+
+  it("cancels underlying ReadableStream when consumer breaks out early", async () => {
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("event: status\ndata: first\n\ndata: second\n\n"));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const received: SseEvent[] = [];
+    for await (const evt of parseSseStream(stream)) {
+      received.push(evt);
+      break;
+    }
+
+    expect(received).toHaveLength(1);
+    expect(canceled).toBe(true);
+  });
+
+  it("strips at most one leading space after data: per WHATWG SSE spec", async () => {
+    const stream = streamFromChunks([
+      "data:   indented  \n",
+      "data:no-space \n\n",
+    ]);
+
+    const events: SseEvent[] = [];
+    for await (const evt of parseSseStream(stream)) {
+      events.push(evt);
+    }
+
+    expect(events).toEqual([
+      {
+        event: "message",
+        data: "  indented  \nno-space ",
+        raw: "  indented  \nno-space ",
+      },
+    ]);
+  });
 });

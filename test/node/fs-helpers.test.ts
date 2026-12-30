@@ -244,4 +244,199 @@ node_modules
       await fs.rm(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it("matches adversarial repeated **/.dockerignore patterns in linear time (no ReDoS)", () => {
+    const evilPattern = "**/".repeat(18) + "nope.txt\n";
+    const deepPath = "a/".repeat(25) + "x";
+    const start = performance.now();
+    const ignore = createDockerignoreMatcher(evilPattern);
+    expect(ignore(deepPath)).toBe(false);
+    expect(ignore("a/b/c/nope.txt")).toBe(true);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("guards against intra-root cyclic symlinks in packDirectoryToTarGz (error & skip)", async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "gmi-cycle-test-"));
+    try {
+      await fs.mkdir(path.join(tmpBase, "sub"), { recursive: true });
+      await fs.writeFile(path.join(tmpBase, "sub", "hello.txt"), "hi");
+      await fs.symlink(".", path.join(tmpBase, "loop"));
+      await fs.symlink("..", path.join(tmpBase, "sub", "up"));
+
+      await expect(packDirectoryToTarGz(tmpBase)).rejects.toThrow(ValidationError);
+
+      const skipped = await packDirectoryToTarGz(tmpBase, { escapingSymlinks: "skip" });
+      expect(skipped.fileCount).toBe(1);
+      expect(skipped.skippedSymlinks).toEqual(["loop", "sub/up"]);
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("handles 100B+100B ustar paths, UTF-8 names, internal ..env symlinks, and ! allowlist negations", async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "gmi-ustar-test-"));
+    try {
+      // Exact 100-byte prefix + "/" + 100-byte filename (previously failed off-by-one)
+      const dir100 = "d".repeat(100);
+      const file100 = "f".repeat(96) + ".txt";
+      await fs.mkdir(path.join(tmpBase, dir100), { recursive: true });
+      await fs.writeFile(path.join(tmpBase, dir100, file100), "exact-100");
+
+      // Multi-byte UTF-8 filename inside nested dir
+      const utf8Dir = "café-".repeat(15) + "dir";
+      await fs.mkdir(path.join(tmpBase, utf8Dir), { recursive: true });
+      await fs.writeFile(path.join(tmpBase, utf8Dir, "résumé.txt"), "utf8-ok");
+
+      // Internal symlink to a filename starting with ".." (valid inside root)
+      await fs.writeFile(path.join(tmpBase, "..env"), "PORT=8080");
+      await fs.symlink(path.join(tmpBase, "..env"), path.join(tmpBase, "env-link"));
+
+      // Allowlist negation test with .dockerignore
+      await fs.mkdir(path.join(tmpBase, "src"), { recursive: true });
+      await fs.writeFile(path.join(tmpBase, "src", "app.ts"), "export const ok = 1;");
+      await fs.writeFile(path.join(tmpBase, "src", "drop.ts"), "ignored");
+
+      const packedAll = await packDirectoryToTarGz(tmpBase);
+      expect(packedAll.fileCount).toBe(6);
+
+      const allowlist = createDockerignoreMatcher("*\n!src/app.ts\n");
+      const packedAllow = await packDirectoryToTarGz(tmpBase, { ignore: allowlist });
+      expect(packedAllow.fileCount).toBe(1);
+
+      const archivePath = path.join(tmpBase, "allow.tar.gz");
+      await fs.writeFile(archivePath, packedAllow.gzipped);
+      const listed = execFileSync("tar", ["-tzf", archivePath], { encoding: "utf8" })
+        .trim()
+        .split("\n");
+      expect(listed).toContain("src/app.ts");
+      expect(listed).not.toContain("src/drop.ts");
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("rewrites JSON-form COPY/ADD, multi-line continuations, preserves heredocs, and rejects ../ escapes", () => {
+    const input = [
+      "FROM node:20-slim",
+      'COPY ["package.json", "tsconfig.json", "/app/"]',
+      'COPY --chown=node:node ["src/index.ts", "/app/src/"]',
+      "COPY a.txt \\",
+      "  b.txt \\",
+      "  /app/",
+      "COPY <<EOF /app/hello.txt",
+      "COPY not-a-dockerfile-instruction /ignored",
+      "EOF",
+    ].join("\n");
+
+    const out = rewriteDockerfileContextPaths(input, "/tmp/ctx");
+    expect(out).toBe(
+      [
+        "FROM node:20-slim",
+        'COPY ["/tmp/ctx/package.json","/tmp/ctx/tsconfig.json","/app/"]',
+        'COPY --chown=node:node ["/tmp/ctx/src/index.ts","/app/src/"]',
+        "COPY /tmp/ctx/a.txt /tmp/ctx/b.txt /app/",
+        "COPY <<EOF /app/hello.txt",
+        "COPY not-a-dockerfile-instruction /ignored",
+        "EOF",
+      ].join("\n"),
+    );
+
+    expect(() =>
+      rewriteDockerfileContextPaths("FROM alpine\nCOPY ../secret.env /app/\n", "/tmp/ctx"),
+    ).toThrow(ValidationError);
+    expect(() =>
+      rewriteDockerfileContextPaths('FROM alpine\nCOPY ["../secret.env", "/app/"]\n', "/tmp/ctx"),
+    ).toThrow(ValidationError);
+  });
+
+  it("createTemplateFromDockerfileDir validates before packing, inherits client fetch, deduplicates content-type, and honors waitOptions.signal", async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "gmi-df-p1-"));
+    try {
+      // 1. Fails fast with ValidationError BEFORE touching disk when name/idempotencyKey invalid
+      const dummyClient = new SandboxClient({ apiKey: "cp-key", baseUrl: "http://127.0.0.1:1" });
+      await expect(
+        createTemplateFromDockerfileDir(dummyClient, {
+          name: "bad name!",
+          contextDir: path.join(tmpBase, "does-not-exist"),
+          resources: { type: "preset", product: "gmi.sandbox.small" },
+          idempotencyKey: "k1",
+        }),
+      ).rejects.toThrow(ValidationError);
+
+      // 2. Inherits client.fetch, merges lowercase content-type without duplication, and honors waitOptions.signal
+      await fs.writeFile(path.join(tmpBase, "Dockerfile"), "FROM alpine\nCOPY a.txt /a.txt\n");
+      await fs.writeFile(path.join(tmpBase, "a.txt"), "hello");
+
+      let stagingContentTypes: string[] = [];
+      let customFetchCalled = 0;
+      const waitController = new AbortController();
+      const mainController = new AbortController();
+
+      const customFetch: typeof globalThis.fetch = async (input, init) => {
+        customFetchCalled += 1;
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/templates")) {
+          return new Response(
+            JSON.stringify({ request_id: "t1", data: { id: "tpl-1", build_id: "bld-1", status: "waiting" } }),
+            { status: 202, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/templates/tpl-1/files")) {
+          return new Response(
+            JSON.stringify({
+              request_id: "f1",
+              data: {
+                id: "file-1",
+                state: "pending",
+                upload: {
+                  method: "PUT",
+                  url: "https://staging.example/upload",
+                  headers: { "content-type": "application/x-gzip" },
+                },
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://staging.example/upload") {
+          const h = new Headers(init?.headers);
+          const ct = h.get("content-type");
+          if (ct) stagingContentTypes.push(ct);
+          return new Response(null, { status: 200 });
+        }
+        if (url.endsWith("/templates/tpl-1/files/file-1")) {
+          // Abort waitOptions.signal on first poll to confirm BOTH signals are respected
+          waitController.abort(new Error("wait cancelled"));
+          return new Response(
+            JSON.stringify({ request_id: "f2", data: { id: "file-1", state: "pending" } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const client = new SandboxClient({
+        apiKey: "cp-key",
+        baseUrl: "https://cp.example/api/v2",
+        fetch: customFetch,
+      });
+
+      await expect(
+        createTemplateFromDockerfileDir(client, {
+          name: "valid-name",
+          contextDir: tmpBase,
+          resources: { type: "preset", product: "gmi.sandbox.small" },
+          idempotencyKey: "k-valid",
+          signal: mainController.signal,
+          waitOptions: { signal: waitController.signal, pollIntervalMs: 10 },
+        }),
+      ).rejects.toThrow(/aborted/i);
+
+      expect(customFetchCalled).toBeGreaterThanOrEqual(4);
+      expect(stagingContentTypes).toEqual(["application/x-gzip"]);
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

@@ -62,29 +62,38 @@ async function verifySandboxV2(): Promise<void> {
   let activeSandbox: ConnectedSandbox | undefined;
   let activeSnapshot: Snapshot | undefined;
 
-  const cleanup = async (): Promise<void> => {
-    if (activeSnapshot) {
-      try {
-        await activeSnapshot.delete();
-        console.log(`[v2] Deleted snapshot ${activeSnapshot.id}`);
-      } catch (err) {
-        if (!(err instanceof NotFoundError)) {
-          console.error(`[v2] Failed to delete snapshot ${activeSnapshot.id}:`, err);
-        }
-      }
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanup = (): Promise<void> => {
+    if (cleanupPromise) {
+      return cleanupPromise;
+    }
+    cleanupPromise = (async () => {
+      const snap = activeSnapshot;
       activeSnapshot = undefined;
-    }
-    if (activeSandbox) {
-      try {
-        await activeSandbox.delete();
-        console.log(`[v2] Deleted sandbox ${activeSandbox.id}`);
-      } catch (err) {
-        if (!(err instanceof NotFoundError)) {
-          console.error(`[v2] Failed to delete sandbox ${activeSandbox.id}:`, err);
+      if (snap) {
+        try {
+          await snap.delete();
+          console.log(`[v2] Deleted snapshot ${snap.id}`);
+        } catch (err) {
+          if (!(err instanceof NotFoundError)) {
+            console.error(`[v2] Failed to delete snapshot ${snap.id}:`, err);
+          }
         }
       }
+      const sb = activeSandbox;
       activeSandbox = undefined;
-    }
+      if (sb) {
+        try {
+          await sb.delete();
+          console.log(`[v2] Deleted sandbox ${sb.id}`);
+        } catch (err) {
+          if (!(err instanceof NotFoundError)) {
+            console.error(`[v2] Failed to delete sandbox ${sb.id}:`, err);
+          }
+        }
+      }
+    })();
+    return cleanupPromise;
   };
 
   const onSignal = (sig: NodeJS.Signals): void => {
@@ -162,7 +171,16 @@ async function verifySandboxV2(): Promise<void> {
   // 6. Post-run 0-leak audit
   const remaining = await client.sandboxes.list({
     metadata: { run_id: runId },
-    state: ["provisioning", "running", "pausing", "paused", "resuming"],
+    state: [
+      "provisioning",
+      "running",
+      "pausing",
+      "paused",
+      "resuming",
+      "evicting",
+      "checkpointing",
+      "updating",
+    ],
   });
   if (remaining.items.length > 0) {
     const ids = remaining.items.map((s) => s.id).join(", ");

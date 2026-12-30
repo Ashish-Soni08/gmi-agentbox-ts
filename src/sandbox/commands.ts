@@ -1,14 +1,17 @@
-import type { ExecutionId } from "../core/brands.js";
+import type { ExecutionId, SandboxId } from "../core/brands.js";
 import { ConflictError, WaitTimeoutError } from "../core/errors.js";
-import { buildUrl, type HttpTransport, type QueryParams } from "../core/http.js";
+import type { QueryParams } from "../core/http.js";
 import { pollUntil } from "../core/polling.js";
 import { assertPositiveInteger, encodePathSegment } from "../core/validation.js";
 import { decodeExecution } from "./decoders.js";
+import type { DataPlaneDeps } from "./deps.js";
 import type {
-  DataPlaneConnection,
   ExecutionData,
+  FailedExecution,
+  NonTerminalExecution,
   RequestOptions,
   RunCommandInput,
+  SucceededExecution,
   WaitExecutionOptions,
 } from "./types.js";
 
@@ -24,12 +27,10 @@ export function isTerminalExecutionStatus(status: ExecutionData["status"]): bool
   );
 }
 
-export interface DataPlaneDeps {
-  readonly transport: HttpTransport;
-  readonly connection: DataPlaneConnection;
-  readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
-  readonly now?: (() => number) | undefined;
-}
+export type ExecutionResult =
+  | (Execution & NonTerminalExecution)
+  | (Execution & SucceededExecution)
+  | (Execution & FailedExecution);
 
 export class Execution {
   private current: ExecutionData;
@@ -46,6 +47,14 @@ export class Execution {
 
   get executionId(): ExecutionId {
     return this.current.executionId;
+  }
+
+  get sandboxId(): SandboxId | undefined {
+    return this.current.sandboxId;
+  }
+
+  get requestId(): string | undefined {
+    return this.current.requestId;
   }
 
   get status(): ExecutionData["status"] {
@@ -80,6 +89,14 @@ export class Execution {
     return this.current.failureReason;
   }
 
+  get startedAt(): string | undefined {
+    return this.current.startedAt;
+  }
+
+  get completedAt(): string | undefined {
+    return this.current.completedAt;
+  }
+
   get accepted(): boolean {
     return this.current.accepted;
   }
@@ -88,21 +105,37 @@ export class Execution {
     return isTerminalExecutionStatus(this.current.status);
   }
 
-  async refresh(options?: RequestOptions): Promise<Execution> {
+  isSucceeded(): this is Execution & SucceededExecution {
+    return this.current.status === "succeeded";
+  }
+
+  isNonTerminal(): this is Execution & NonTerminalExecution {
+    return !this.isTerminal;
+  }
+
+  isFailed(): this is Execution & FailedExecution {
+    return (
+      this.current.status === "failed" ||
+      this.current.status === "cancelled" ||
+      this.current.status === "timed_out"
+    );
+  }
+
+  async refresh(options?: RequestOptions): Promise<ExecutionResult> {
     const fresh = await this.commands.get(this.current.executionId, options);
     this.current = fresh.data;
-    return this;
+    return this as ExecutionResult;
   }
 
-  async cancel(options?: RequestOptions): Promise<Execution> {
+  async cancel(options?: RequestOptions): Promise<ExecutionResult> {
     const updated = await this.commands.cancel(this.current.executionId, options);
     this.current = updated.data;
-    return this;
+    return this as ExecutionResult;
   }
 
-  async wait(options?: WaitExecutionOptions): Promise<Execution> {
+  async wait(options?: WaitExecutionOptions): Promise<ExecutionResult> {
     if (this.isTerminal) {
-      return this;
+      return this as ExecutionResult;
     }
 
     const timeoutMs = options?.timeoutMs ?? DEFAULT_WAIT_EXEC_TIMEOUT_MS;
@@ -110,7 +143,7 @@ export class Execution {
     const cancelOnTimeout = options?.cancelOnTimeout ?? true;
 
     try {
-      return await pollUntil<Execution>({
+      return await pollUntil<ExecutionResult>({
         timeoutMs,
         pollIntervalMs,
         resource: `execution ${this.current.executionId}`,
@@ -120,7 +153,7 @@ export class Execution {
         check: async () => {
           await this.refresh({ signal: options?.signal });
           if (this.isTerminal) {
-            return { done: true, value: this };
+            return { done: true, value: this as ExecutionResult };
           }
           return { done: false, state: this.current.status };
         },
@@ -132,9 +165,13 @@ export class Execution {
         } catch (cancelErr) {
           // If completion beat cancel (409), refresh and return the completed execution.
           if (cancelErr instanceof ConflictError) {
-            await this.refresh({ signal: options?.signal });
-            if (this.isTerminal) {
-              return this;
+            try {
+              await this.refresh({ signal: options?.signal });
+              if (this.isTerminal) {
+                return this as ExecutionResult;
+              }
+            } catch {
+              // Preserve the original WaitTimeoutError if refresh fails.
             }
           }
         }
@@ -145,26 +182,21 @@ export class Execution {
 }
 
 export class SandboxCommands {
-  private readonly transport: HttpTransport;
-  private readonly connection: DataPlaneConnection;
-  readonly sleep: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
-  readonly now: (() => number) | undefined;
+  private readonly deps: DataPlaneDeps;
 
   constructor(deps: DataPlaneDeps) {
-    this.transport = deps.transport;
-    this.connection = deps.connection;
-    this.sleep = deps.sleep;
-    this.now = deps.now;
+    this.deps = deps;
   }
 
-  private dpHeaders(): Record<string, string> {
-    return {
-      Accept: "application/json",
-      "X-Access-Token": this.connection.accessToken,
-    };
+  get sleep(): ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined {
+    return this.deps.plane.sleep;
   }
 
-  async run(input: RunCommandInput): Promise<Execution> {
+  get now(): (() => number) | undefined {
+    return this.deps.plane.now;
+  }
+
+  async run(input: RunCommandInput): Promise<ExecutionResult> {
     if (input.waitTimeoutSeconds !== undefined) {
       assertPositiveInteger(input.waitTimeoutSeconds, "waitTimeoutSeconds", 1, 25);
     }
@@ -172,13 +204,10 @@ export class SandboxCommands {
       assertPositiveInteger(input.executionTimeoutSeconds, "executionTimeoutSeconds", 1, 3600);
     }
 
-    const query: Record<string, string | number | boolean | undefined> = {};
-    if (input.wait !== undefined) {
-      query["wait"] = input.wait;
-    }
-    if (input.waitTimeoutSeconds !== undefined) {
-      query["wait_timeout_seconds"] = input.waitTimeoutSeconds;
-    }
+    const query: QueryParams = {
+      wait: input.wait,
+      wait_timeout_seconds: input.waitTimeoutSeconds,
+    };
 
     const parameters: Record<string, unknown> = {
       command: input.command,
@@ -196,10 +225,8 @@ export class SandboxCommands {
       parameters["execution_timeout_seconds"] = input.executionTimeoutSeconds;
     }
 
-    const resp = await this.transport.request({
-      method: "POST",
-      url: buildUrl(this.connection.dataPlaneUrl, "/executions", query as QueryParams),
-      headers: this.dpHeaders(),
+    const resp = await this.deps.plane.request("POST", "/executions", {
+      query,
       json: {
         action: "exec",
         parameters,
@@ -208,30 +235,27 @@ export class SandboxCommands {
       signal: input.signal,
     });
 
-    return new Execution(this, decodeExecution(resp.body, resp.status));
+    return new Execution(this, decodeExecution(resp.body, resp.status)) as ExecutionResult;
   }
 
-  async get(executionId: ExecutionId | string, options?: RequestOptions): Promise<Execution> {
+  async get(executionId: ExecutionId | string, options?: RequestOptions): Promise<ExecutionResult> {
     const encodedId = encodePathSegment(executionId, "executionId");
-    const resp = await this.transport.request({
-      method: "GET",
-      url: buildUrl(this.connection.dataPlaneUrl, `/executions/${encodedId}`),
-      headers: this.dpHeaders(),
+    const resp = await this.deps.plane.request("GET", `/executions/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
-    return new Execution(this, decodeExecution(resp.body, resp.status));
+    return new Execution(this, decodeExecution(resp.body, resp.status)) as ExecutionResult;
   }
 
-  async cancel(executionId: ExecutionId | string, options?: RequestOptions): Promise<Execution> {
+  async cancel(
+    executionId: ExecutionId | string,
+    options?: RequestOptions,
+  ): Promise<ExecutionResult> {
     const encodedId = encodePathSegment(executionId, "executionId");
-    const resp = await this.transport.request({
-      method: "POST",
-      url: buildUrl(this.connection.dataPlaneUrl, `/executions/${encodedId}/cancel`),
-      headers: this.dpHeaders(),
+    const resp = await this.deps.plane.request("POST", `/executions/${encodedId}/cancel`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
-    return new Execution(this, decodeExecution(resp.body, resp.status));
+    return new Execution(this, decodeExecution(resp.body, resp.status)) as ExecutionResult;
   }
 }

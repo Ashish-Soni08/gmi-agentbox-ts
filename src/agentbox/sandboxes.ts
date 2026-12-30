@@ -1,7 +1,14 @@
-import { asAgentSlug, asSandboxId, type AgentSlug, type ExecutionId, type SandboxId } from "../core/brands.js";
-import { asRecord, parseJsonBytes } from "../core/decode.js";
-import { TerminalStateError, TransportError, ValidationError } from "../core/errors.js";
-import { buildUrl, type QueryParams } from "../core/http.js";
+import {
+  asAgentSlug,
+  asSandboxId,
+  type AgentSlug,
+  type ExecutionId,
+  type SandboxId,
+} from "../core/brands.js";
+import { asOptionalString, asRecord, decodeBrand, parseJsonBytes } from "../core/decode.js";
+import { TerminalStateError, ValidationError } from "../core/errors.js";
+import { openManagedSandbox, type DisposableHandle } from "../core/lifecycle.js";
+import { buildMultipartFileForm, withMetadataQuery, type PlaneClient } from "../core/plane.js";
 import { pollUntil } from "../core/polling.js";
 import { parseSseStream } from "../core/sse.js";
 import {
@@ -11,8 +18,6 @@ import {
   validateMetadata,
   validateSandboxPath,
 } from "../core/validation.js";
-import type { WebSocketConstructor, WebSocketLike } from "../sandbox/types.js";
-import type { AgentBoxDeps } from "./catalog.js";
 import {
   decodeAgentBoxExecution,
   decodeAgentBoxExpiry,
@@ -22,6 +27,11 @@ import {
   decodeAgentBoxSandboxRecord,
   decodeAgentBoxSnapshotRecord,
 } from "./decoders.js";
+import {
+  AgentBoxShellSession,
+  connectAgentBoxShell,
+  decodeAgentBoxShellMessage,
+} from "./shell.js";
 import type { AgentBoxSnapshot, AgentBoxSnapshotCollection } from "./snapshots.js";
 import type {
   AgentBoxExecuteInput,
@@ -34,13 +44,14 @@ import type {
   AgentBoxSandboxPause,
   AgentBoxSandboxRecord,
   AgentBoxSandboxResume,
-  AgentBoxShellMessage,
   AgentBoxShellOptions,
   AgentBoxUploadFileInput,
   AgentBoxWaitOptions,
   LaunchSandboxInput,
   StreamEvent,
 } from "./types.js";
+
+export { AgentBoxShellSession, decodeAgentBoxShellMessage };
 
 const DEFAULT_WAIT_RUNNING_MS = 300_000;
 const DEFAULT_WAIT_POLL_MS = 2_000;
@@ -53,81 +64,6 @@ export const AGENTBOX_V1_METADATA_LIMITS = {
   keyPattern: /^[A-Za-z0-9_.-]{1,63}$/,
   reservedKeys: ["source", "task_name"],
 } as const;
-
-export function decodeAgentBoxShellMessage(text: string): AgentBoxShellMessage {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const rec = parsed as Record<string, unknown>;
-      if (typeof rec["type"] === "string" && rec["type"].length > 0) {
-        return {
-          type: rec["type"],
-          data: typeof rec["data"] === "string" ? rec["data"] : undefined,
-          message: typeof rec["message"] === "string" ? rec["message"] : undefined,
-        };
-      }
-    }
-  } catch {
-    // Plain text frame fallback, matching agentbox-sdk-go DecodeShellMessage
-  }
-  return { type: "", data: text };
-}
-
-export class AgentBoxShellSession {
-  private readonly socket: WebSocketLike;
-  private readonly messageListeners = new Set<(msg: AgentBoxShellMessage) => void>();
-  private readonly closeListeners = new Set<(code: number, reason: string) => void>();
-  private readonly errorListeners = new Set<(error: unknown) => void>();
-
-  constructor(socket: WebSocketLike) {
-    this.socket = socket;
-    this.socket.addEventListener("message", (rawEvent: unknown) => {
-      const evt = rawEvent as { data?: unknown };
-      if (typeof evt.data === "string") {
-        const msg = decodeAgentBoxShellMessage(evt.data);
-        for (const fn of this.messageListeners) fn(msg);
-      }
-    });
-    this.socket.addEventListener("close", (rawEvent: unknown) => {
-      const evt = rawEvent as { code?: number; reason?: string };
-      for (const fn of this.closeListeners) {
-        fn(typeof evt.code === "number" ? evt.code : 1000, typeof evt.reason === "string" ? evt.reason : "");
-      }
-    });
-    this.socket.addEventListener("error", (rawEvent: unknown) => {
-      for (const fn of this.errorListeners) fn(rawEvent);
-    });
-  }
-
-  sendInput(data: string): void {
-    this.socket.send(JSON.stringify({ type: "stdin", data }));
-  }
-
-  resize(cols: number, rows: number): void {
-    assertPositiveInteger(cols, "cols", 1);
-    assertPositiveInteger(rows, "rows", 1);
-    this.socket.send(JSON.stringify({ type: "resize", cols, rows }));
-  }
-
-  onMessage(listener: (msg: AgentBoxShellMessage) => void): () => void {
-    this.messageListeners.add(listener);
-    return () => this.messageListeners.delete(listener);
-  }
-
-  onClose(listener: (code: number, reason: string) => void): () => void {
-    this.closeListeners.add(listener);
-    return () => this.closeListeners.delete(listener);
-  }
-
-  onError(listener: (error: unknown) => void): () => void {
-    this.errorListeners.add(listener);
-    return () => this.errorListeners.delete(listener);
-  }
-
-  close(code?: number, reason?: string): void {
-    this.socket.close(code, reason);
-  }
-}
 
 export class AgentBoxSandbox {
   private current: AgentBoxSandboxRecord;
@@ -198,6 +134,7 @@ export class AgentBoxSandbox {
 
   async delete(options?: AgentBoxRequestOptions): Promise<void> {
     await this.collection.delete(this.current.id, options);
+    this.current = { ...this.current, status: "deleted" };
   }
 
   async setTimeout(
@@ -271,12 +208,11 @@ export class AgentBoxSandbox {
     readonly name?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<AgentBoxSnapshot> {
-    const snap = await this.collection.createSnapshot(this.current.id, {
+    return this.collection.createSnapshot(this.current.id, {
       name: options?.name,
       agentSlug: this.current.agentSlug,
       signal: options?.signal,
     });
-    return snap;
   }
 
   async shell(options?: AgentBoxShellOptions): Promise<AgentBoxShellSession> {
@@ -285,20 +221,28 @@ export class AgentBoxSandbox {
 }
 
 export class AgentBoxSandboxCollection {
-  private readonly deps: AgentBoxDeps;
+  private readonly plane: PlaneClient;
   private readonly snapshots: AgentBoxSnapshotCollection;
 
-  constructor(deps: AgentBoxDeps, snapshots: AgentBoxSnapshotCollection) {
-    this.deps = deps;
+  constructor(plane: PlaneClient, snapshots: AgentBoxSnapshotCollection) {
+    this.plane = plane;
     this.snapshots = snapshots;
   }
 
   get sleep(): ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined {
-    return this.deps.sleep;
+    return this.plane.sleep;
   }
 
   get now(): (() => number) | undefined {
-    return this.deps.now;
+    return this.plane.now;
+  }
+
+  open(
+    slug: AgentSlug | string,
+    input: LaunchSandboxInput,
+    waitOptions?: AgentBoxWaitOptions,
+  ): Promise<DisposableHandle<AgentBoxSandbox>> {
+    return openManagedSandbox(() => this.launch(slug, input), waitOptions);
   }
 
   async launchInternal(
@@ -308,7 +252,7 @@ export class AgentBoxSandboxCollection {
     templateId?: string,
   ): Promise<AgentBoxSandbox> {
     const encodedSlug = encodePathSegment(slug, "agentSlug");
-    const hasSnapshot = input.snapshotId !== undefined && input.snapshotId.length > 0;
+    const hasSnapshot = input.snapshotId !== undefined && input.snapshotId.trim().length > 0;
     if (!hasSnapshot && resolvedIdcName.trim().length === 0) {
       throw new ValidationError(
         "idcName is required when launching a sandbox without snapshotId",
@@ -317,10 +261,8 @@ export class AgentBoxSandboxCollection {
     if (input.metadata !== undefined) {
       validateMetadata(input.metadata, AGENTBOX_V1_METADATA_LIMITS);
     }
-    if (input.timeoutSeconds !== undefined && input.timeoutSeconds > 0 && input.timeoutSeconds < 60) {
-      throw new ValidationError(
-        `timeoutSeconds must be at least 60 seconds, got ${input.timeoutSeconds}`,
-      );
+    if (input.timeoutSeconds !== undefined) {
+      assertPositiveInteger(input.timeoutSeconds, "timeoutSeconds", 60);
     }
 
     const body: Record<string, unknown> = {};
@@ -343,41 +285,40 @@ export class AgentBoxSandboxCollection {
     if (input.metadata !== undefined && Object.keys(input.metadata).length > 0) {
       body["metadata"] = input.metadata;
     }
-    if (input.timeoutSeconds !== undefined && input.timeoutSeconds > 0) {
+    if (input.timeoutSeconds !== undefined) {
       body["timeout_seconds"] = input.timeoutSeconds;
     }
     if (hasSnapshot) {
       body["snapshot_id"] = input.snapshotId;
     }
 
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}/tasks`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", `/deployments/${encodedSlug}/tasks`, {
       json: body,
       signal: input.signal,
     });
 
     const payload = asRecord(parseJsonBytes(resp.body, "launchSandbox"), "launchSandbox");
-    const taskId = typeof payload["task_id"] === "string"
-      ? payload["task_id"]
-      : typeof payload["id"] === "string"
-        ? payload["id"]
-        : "";
-    const status = typeof payload["status"] === "string" ? payload["status"] : "creating";
+    const rawTaskId = payload["task_id"] ?? payload["id"];
+    const taskIdPath =
+      payload["task_id"] !== undefined ? "launchSandbox.task_id" : "launchSandbox.id";
+    const taskId = decodeBrand(rawTaskId, taskIdPath, asSandboxId);
+    const status =
+      asOptionalString(payload["status"], "launchSandbox.status") ??
+      asOptionalString(payload["task_status"], "launchSandbox.task_status") ??
+      "creating";
 
     const record = decodeAgentBoxSandboxRecord(
       {
-        id: asSandboxId(taskId),
-        task_status: status,
         deployment_slug: slug,
         idc_name: resolvedIdcName,
         instance_type: input.instanceType ?? "",
         display_name: input.displayName ?? "",
         metadata: input.metadata ?? {},
-        expiry_pinned: input.timeoutSeconds !== undefined && input.timeoutSeconds > 0,
+        expiry_pinned: input.timeoutSeconds !== undefined,
         ...(hasSnapshot ? { source_snapshot_id: input.snapshotId } : {}),
         ...payload,
+        id: taskId,
+        task_status: status,
       },
       "launchSandbox",
     );
@@ -397,24 +338,22 @@ export class AgentBoxSandboxCollection {
         ? undefined
         : typeof params.status === "string"
           ? params.status
-          : params.status.join(",");
+          : params.status.length > 0
+            ? params.status.join(",")
+            : undefined;
 
-    const query: Record<string, string | number | undefined> = {
-      page,
-      page_size: pageSize,
-      deployment_id: params?.agentId,
-      status: statusStr,
-    };
-    if (params?.metadata) {
-      for (const [k, v] of Object.entries(params.metadata)) {
-        query[`metadata[${k}]`] = v;
-      }
-    }
+    const query = withMetadataQuery(
+      {
+        page,
+        page_size: pageSize,
+        deployment_id: params?.agentId,
+        status: statusStr,
+      },
+      params?.metadata,
+    );
 
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/tasks", query as QueryParams),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", "/tasks", {
+      query,
       signal: params?.signal,
     });
 
@@ -436,10 +375,7 @@ export class AgentBoxSandboxCollection {
     options?: AgentBoxRequestOptions,
   ): Promise<AgentBoxSandbox> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", `/tasks/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -452,10 +388,7 @@ export class AgentBoxSandboxCollection {
 
   async delete(sandboxId: SandboxId | string, options?: AgentBoxRequestOptions): Promise<void> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    await this.deps.transport.request({
-      method: "DELETE",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    await this.plane.request("DELETE", `/tasks/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -468,10 +401,7 @@ export class AgentBoxSandboxCollection {
   ): Promise<AgentBoxSandboxExpiry> {
     assertPositiveInteger(timeoutSeconds, "timeoutSeconds", 60);
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/timeout`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", `/tasks/${encodedId}/timeout`, {
       json: { timeout_seconds: timeoutSeconds },
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
@@ -484,10 +414,7 @@ export class AgentBoxSandboxCollection {
     options?: AgentBoxRequestOptions,
   ): Promise<AgentBoxSandboxPause> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/pause`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", `/tasks/${encodedId}/pause`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -501,18 +428,15 @@ export class AgentBoxSandboxCollection {
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<AgentBoxSandboxResume> {
-    if (options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0) {
+    if (options?.timeoutSeconds !== undefined) {
       assertPositiveInteger(options.timeoutSeconds, "timeoutSeconds", 60);
     }
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
     const body =
-      options?.timeoutSeconds !== undefined && options.timeoutSeconds > 0
+      options?.timeoutSeconds !== undefined
         ? { timeout_seconds: options.timeoutSeconds }
         : undefined;
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/resume`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", `/tasks/${encodedId}/resume`, {
       ...(body !== undefined ? { json: body } : {}),
       signal: options?.signal,
     });
@@ -524,16 +448,11 @@ export class AgentBoxSandboxCollection {
     options?: { readonly signal?: AbortSignal | undefined },
   ): AsyncIterable<StreamEvent> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const deps = this.deps;
+    const plane = this.plane;
     return {
       async *[Symbol.asyncIterator]() {
-        const resp = await deps.transport.requestStream({
-          method: "GET",
-          url: buildUrl(deps.baseUrl, `/tasks/${encodedId}/stream`),
-          headers: {
-            ...deps.authHeaders(),
-            Accept: "text/event-stream",
-          },
+        const resp = await plane.requestStream("GET", `/tasks/${encodedId}/stream`, {
+          headers: { Accept: "text/event-stream" },
           signal: options?.signal,
         });
         yield* parseSseStream(resp.stream, { signal: options?.signal });
@@ -558,10 +477,7 @@ export class AgentBoxSandboxCollection {
       body["wait_timeout_seconds"] = input.waitTimeoutSeconds;
     }
 
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/executions`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", `/tasks/${encodedId}/executions`, {
       json: body,
       signal: input.signal,
     });
@@ -575,13 +491,14 @@ export class AgentBoxSandboxCollection {
   ): Promise<AgentBoxExecution> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
     const encodedExecId = encodePathSegment(executionId, "executionId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/executions/${encodedExecId}`),
-      headers: this.deps.authHeaders(),
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-    });
+    const resp = await this.plane.request(
+      "GET",
+      `/tasks/${encodedId}/executions/${encodedExecId}`,
+      {
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      },
+    );
     return decodeAgentBoxExecution(resp.body, resp.status);
   }
 
@@ -592,13 +509,14 @@ export class AgentBoxSandboxCollection {
   ): Promise<AgentBoxExecution> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
     const encodedExecId = encodePathSegment(executionId, "executionId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/executions/${encodedExecId}/cancel`),
-      headers: this.deps.authHeaders(),
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-    });
+    const resp = await this.plane.request(
+      "POST",
+      `/tasks/${encodedId}/executions/${encodedExecId}/cancel`,
+      {
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      },
+    );
     return decodeAgentBoxExecution(resp.body, resp.status);
   }
 
@@ -609,25 +527,10 @@ export class AgentBoxSandboxCollection {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
     const validPath = validateSandboxPath(input.path);
     const filename = input.filename ?? extractFilenameFromContentDisposition(null, validPath);
+    const form = buildMultipartFileForm(input.content, filename);
 
-    let blob: Blob;
-    if (input.content instanceof Blob) {
-      blob = input.content;
-    } else if (typeof input.content === "string") {
-      blob = new Blob([input.content], { type: "application/octet-stream" });
-    } else {
-      const copy = new Uint8Array(input.content.byteLength);
-      copy.set(input.content);
-      blob = new Blob([copy], { type: "application/octet-stream" });
-    }
-
-    const form = new FormData();
-    form.append("file", blob, filename);
-
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/files`, { path: validPath }),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", `/tasks/${encodedId}/files`, {
+      query: { path: validPath },
       body: form,
       signal: input.signal,
     });
@@ -648,10 +551,9 @@ export class AgentBoxSandboxCollection {
   ): Promise<AgentBoxFileDownload> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
     const validPath = validateSandboxPath(sandboxPath);
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/files`, { path: validPath }),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", `/tasks/${encodedId}/files`, {
+      query: { path: validPath },
+      headers: { Accept: "*/*" },
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -678,10 +580,7 @@ export class AgentBoxSandboxCollection {
       throw new ValidationError("Snapshot name must be at most 255 characters");
     }
     const body = options?.name ? { name: options.name } : undefined;
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/snapshots`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", `/tasks/${encodedId}/snapshots`, {
       ...(body !== undefined ? { json: body } : {}),
       signal: options?.signal,
     });
@@ -699,52 +598,6 @@ export class AgentBoxSandboxCollection {
     sandboxId: SandboxId | string,
     options?: AgentBoxShellOptions,
   ): Promise<AgentBoxShellSession> {
-    const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const httpUrl = new URL(buildUrl(this.deps.baseUrl, `/tasks/${encodedId}/shell`));
-    httpUrl.protocol = httpUrl.protocol === "https:" ? "wss:" : "ws:";
-
-    const WsCtor =
-      options?.WebSocket ??
-      (globalThis as unknown as { WebSocket?: WebSocketConstructor }).WebSocket;
-    if (!WsCtor) {
-      throw new ValidationError(
-        "No WebSocket constructor available; pass { WebSocket } to sandbox.shell()",
-      );
-    }
-
-    const socket = new WsCtor(httpUrl.toString(), {
-      headers: this.deps.authHeaders(),
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      if (options?.signal?.aborted) {
-        socket.close();
-        reject(new TransportError("Shell connect aborted", { phase: "connect", cause: options.signal.reason }));
-        return;
-      }
-      const cleanup = (): void => {
-        socket.removeEventListener("open", onOpen);
-        socket.removeEventListener("error", onError);
-        options?.signal?.removeEventListener("abort", onAbort);
-      };
-      const onOpen = (): void => {
-        cleanup();
-        resolve();
-      };
-      const onError = (err: unknown): void => {
-        cleanup();
-        reject(new TransportError("AgentBox WebSocket shell failed", { phase: "connect", cause: err }));
-      };
-      const onAbort = (): void => {
-        cleanup();
-        socket.close();
-        reject(new TransportError("Shell connect aborted", { phase: "connect", cause: options?.signal?.reason }));
-      };
-      socket.addEventListener("open", onOpen);
-      socket.addEventListener("error", onError);
-      options?.signal?.addEventListener("abort", onAbort, { once: true });
-    });
-
-    return new AgentBoxShellSession(socket);
+    return connectAgentBoxShell(this.plane, sandboxId, options);
   }
 }

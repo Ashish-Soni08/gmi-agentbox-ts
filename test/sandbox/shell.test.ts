@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { SandboxClient, ValidationError, type WebSocketLike } from "../../src/sandbox.js";
+import {
+  SandboxClient,
+  TransportError,
+  ValidationError,
+  type WebSocketLike,
+} from "../../src/sandbox.js";
 import { sendJson, startMockServer } from "../helpers/mock-server.js";
 
 describe("SandboxShell (HTTP lifecycle + binary-frame WS adapter)", () => {
@@ -140,6 +145,128 @@ describe("SandboxShell (HTTP lifecycle + binary-frame WS adapter)", () => {
       expect(closed.status).toBe("closed");
     } finally {
       await Promise.all([cpServer.close(), dpServer.close()]);
+    }
+  });
+
+  it("preserves wss://, rejects cross-origin/downgrade connectUrl, buffers early frames, and rejects pre-open close", async () => {
+    const cpServer = await startMockServer((_req, res) => {
+      sendJson(res, 201, {
+        request_id: "cp-1",
+        data: {
+          id: "sb-wss",
+          sandbox_key: "k1",
+          domain: "sandbox.gmi.cloud",
+          sandbox_access_token: "secret-dp-token",
+          state: "running",
+        },
+      });
+    });
+
+    try {
+      const client = new SandboxClient({
+        apiKey: "cp-key",
+        baseUrl: cpServer.url,
+        // Use real default https:// dataPlaneUrlBuilder -> https://k1.sandbox.gmi.cloud
+      });
+      const sb = await client.sandboxes.create({ templateId: "tpl-1" });
+
+      let ctorCalls = 0;
+      let capturedUrl = "";
+      let binaryTypeAtOpen = "";
+
+      class WssFakeSocket implements WebSocketLike {
+        binaryType = "blob";
+        readyState = 1;
+        private readonly listeners = new Map<string, Set<(evt: unknown) => void>>();
+
+        constructor(url: string) {
+          ctorCalls += 1;
+          capturedUrl = url;
+          queueMicrotask(() => {
+            binaryTypeAtOpen = this.binaryType;
+            for (const fn of this.listeners.get("open") ?? []) fn({});
+            // Immediately emit an early binary frame in the same tick as "open"
+            const early = new TextEncoder().encode("welcome-banner\n");
+            for (const fn of this.listeners.get("message") ?? []) {
+              fn({ data: early.buffer });
+            }
+          });
+        }
+        send(): void {}
+        close(): void {}
+        addEventListener(type: string, listener: (event: unknown) => void): void {
+          let set = this.listeners.get(type);
+          if (!set) {
+            set = new Set();
+            this.listeners.set(type, set);
+          }
+          set.add(listener);
+        }
+        removeEventListener(type: string, listener: (event: unknown) => void): void {
+          this.listeners.get(type)?.delete(listener);
+        }
+      }
+
+      // 1. Cross-origin, scheme-relative, TLS downgrade, and non-ws schemes MUST fail BEFORE constructing socket
+      for (const badUrl of [
+        "https://attacker.example/steal",
+        "wss://attacker.example/steal",
+        "//attacker.example/steal",
+        "ws://k1.sandbox.gmi.cloud/shell/connect",
+        "http://k1.sandbox.gmi.cloud/shell/connect",
+        "javascript:alert(1)",
+      ]) {
+        await expect(
+          sb.shell.attach({ connectUrl: badUrl, WebSocket: WssFakeSocket }),
+        ).rejects.toThrow(ValidationError);
+      }
+      expect(ctorCalls).toBe(0);
+
+      // 2. Existing wss:// same-origin URL MUST stay wss:// (never downgraded to ws://)
+      //    and binaryType must be set before "open", and early frames must not be dropped.
+      const session = await sb.shell.attach({
+        connectUrl: "wss://k1.sandbox.gmi.cloud/shell/connect?token=ok",
+        WebSocket: WssFakeSocket,
+      });
+      expect(capturedUrl).toBe("wss://k1.sandbox.gmi.cloud/shell/connect?token=ok");
+      expect(binaryTypeAtOpen).toBe("arraybuffer");
+
+      const earlyChunks: string[] = [];
+      session.onData((chunk) => earlyChunks.push(new TextDecoder().decode(chunk)));
+      expect(earlyChunks).toEqual(["welcome-banner\n"]);
+
+      // 3. Pre-open close without error rejects cleanly instead of hanging
+      class PreOpenCloseSocket implements WebSocketLike {
+        binaryType = "blob";
+        readyState = 3;
+        private readonly listeners = new Map<string, Set<(evt: unknown) => void>>();
+        constructor() {
+          queueMicrotask(() => {
+            for (const fn of this.listeners.get("close") ?? []) {
+              fn({ code: 1008, reason: "policy violation" });
+            }
+          });
+        }
+        send(): void {}
+        close(): void {}
+        addEventListener(type: string, listener: (event: unknown) => void): void {
+          let set = this.listeners.get(type);
+          if (!set) {
+            set = new Set();
+            this.listeners.set(type, set);
+          }
+          set.add(listener);
+        }
+        removeEventListener(type: string, listener: (event: unknown) => void): void {
+          this.listeners.get(type)?.delete(listener);
+        }
+      }
+
+      await expect(
+        sb.shell.attach({ connectUrl: "/shell/connect", WebSocket: PreOpenCloseSocket }),
+      ).rejects.toThrow(TransportError);
+    } finally {
+      await cpServer.close();
     }
   });
 });

@@ -24,6 +24,14 @@ function decodeEventPayload(rawData: string): unknown {
   }
 }
 
+function stripLeadingSpace(value: string): string {
+  return value.startsWith(" ") ? value.slice(1) : value;
+}
+
+function utf8ByteLength(str: string, encoder: TextEncoder): number {
+  return encoder.encode(str).byteLength;
+}
+
 export async function* parseSseStream(
   stream: ReadableStream<Uint8Array>,
   options?: SseParseOptions,
@@ -37,6 +45,14 @@ export async function* parseSseStream(
   let buffer = "";
   let eventName = "";
   let dataLines: string[] = [];
+  let streamDone = false;
+
+  const assertWithinLineLimit = (text: string): void => {
+    // UTF-8 uses at most 3 bytes per UTF-16 code unit; avoid allocating unless close to the cap.
+    if (text.length * 3 > maxLineBytes && utf8ByteLength(text, encoder) > maxLineBytes) {
+      throw new ProtocolError(`SSE line exceeded maximum length of ${maxLineBytes} bytes`);
+    }
+  };
 
   const flushEvent = (): SseEvent | null => {
     if (eventName.length === 0 && dataLines.length === 0) {
@@ -51,6 +67,31 @@ export async function* parseSseStream(
     eventName = "";
     dataLines = [];
     return evt;
+  };
+
+  const processLine = (rawLine: string): SseEvent | null => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    assertWithinLineLimit(line);
+
+    if (line.startsWith(":")) {
+      return {
+        event: "heartbeat",
+        data: line.slice(1).trim(),
+        raw: line,
+      };
+    }
+    if (line.length === 0) {
+      return flushEvent();
+    }
+    if (line.startsWith("event:")) {
+      eventName = stripLeadingSpace(line.slice("event:".length));
+      return null;
+    }
+    if (line.startsWith("data:")) {
+      dataLines.push(stripLeadingSpace(line.slice("data:".length)));
+      return null;
+    }
+    return null;
   };
 
   const onAbort = (): void => {
@@ -75,6 +116,7 @@ export async function* parseSseStream(
       }
 
       if (chunkResult.done) {
+        streamDone = true;
         buffer += decoder.decode();
         break;
       }
@@ -85,46 +127,20 @@ export async function* parseSseStream(
       while (newlineIdx !== -1) {
         const lineRaw = buffer.slice(0, newlineIdx);
         buffer = buffer.slice(newlineIdx + 1);
-        const line = lineRaw.endsWith("\r") ? lineRaw.slice(0, -1) : lineRaw;
-
-        if (encoder.encode(line).byteLength > maxLineBytes) {
-          throw new ProtocolError(`SSE line exceeded maximum length of ${maxLineBytes} bytes`);
+        const evt = processLine(lineRaw);
+        if (evt !== null) {
+          yield evt;
         }
-
-        if (line.startsWith(":")) {
-          yield {
-            event: "heartbeat",
-            data: line.slice(1).trim(),
-            raw: line,
-          };
-        } else if (line.length === 0) {
-          const evt = flushEvent();
-          if (evt !== null) {
-            yield evt;
-          }
-        } else if (line.startsWith("event:")) {
-          eventName = line.slice("event:".length).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice("data:".length).trim());
-        }
-
         newlineIdx = buffer.indexOf("\n");
       }
 
-      if (encoder.encode(buffer).byteLength > maxLineBytes) {
-        throw new ProtocolError(`SSE line exceeded maximum length of ${maxLineBytes} bytes`);
-      }
+      assertWithinLineLimit(buffer);
     }
 
-    // Handle trailing buffered line without final newline
     if (buffer.length > 0) {
-      const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
-      if (line.startsWith(":")) {
-        yield { event: "heartbeat", data: line.slice(1).trim(), raw: line };
-      } else if (line.startsWith("event:")) {
-        eventName = line.slice("event:".length).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice("data:".length).trim());
+      const evt = processLine(buffer);
+      if (evt !== null) {
+        yield evt;
       }
     }
     const trailing = flushEvent();
@@ -133,6 +149,9 @@ export async function* parseSseStream(
     }
   } finally {
     signal?.removeEventListener("abort", onAbort);
+    if (!streamDone) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }

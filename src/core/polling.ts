@@ -1,4 +1,4 @@
-import { WaitTimeoutError } from "./errors.js";
+import { TransportError, WaitTimeoutError } from "./errors.js";
 import { defaultSleep } from "./http.js";
 
 export type PollStep<T> =
@@ -21,6 +21,12 @@ export async function pollUntil<T>(options: PollOptions<T>): Promise<T> {
   const deadline = now() + options.timeoutMs;
 
   for (;;) {
+    if (options.signal?.aborted) {
+      throw new TransportError(`Polling aborted while waiting for ${options.resource}`, {
+        phase: null,
+        cause: options.signal.reason,
+      });
+    }
     const step = await options.check();
     if (step.done) {
       return step.value;

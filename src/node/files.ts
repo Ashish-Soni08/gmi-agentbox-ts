@@ -13,6 +13,15 @@ import type {
 import { createDockerignoreMatcher } from "./dockerignore.js";
 import { DEFAULT_MAX_UNPACKED_BYTES, packDirectoryToTarGz } from "./tar.js";
 
+function isEnoent(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { readonly code?: unknown }).code === "ENOENT"
+  );
+}
+
 export async function uploadFileFromPath(
   sandbox: ConnectedSandbox,
   localPath: string,
@@ -63,8 +72,8 @@ function shellQuote(arg: string): string {
 
 /**
  * Packs a local directory into a `.tar.gz` archive (enforcing the 512 MiB unpacked limit and
- * symlink escape guard), uploads it to a temporary sandbox path, extracts it into `remoteDir`
- * via `/bin/sh`, and removes the temporary archive in `finally`.
+ * symlink escape/cycle guards), uploads it to a temporary sandbox path, extracts it into
+ * `remoteDir` via `/bin/sh`, and removes the temporary archive in `finally`.
  */
 export async function uploadTree(
   sandbox: ConnectedSandbox,
@@ -80,9 +89,18 @@ export async function uploadTree(
       const dockerignoreContent = await fs.readFile(path.join(localDir, ".dockerignore"), "utf8");
       const diMatcher = createDockerignoreMatcher(dockerignoreContent);
       const userIgnore = ignoreFn;
-      ignoreFn = (rel) => diMatcher(rel) || (userIgnore ? userIgnore(rel) : false);
-    } catch {
-      // No .dockerignore present
+      const combined = (rel: string): boolean =>
+        diMatcher(rel) || (userIgnore ? userIgnore(rel) : false);
+      Object.defineProperty(combined, "hasNegations", {
+        value: diMatcher.hasNegations,
+        enumerable: true,
+        writable: false,
+      });
+      ignoreFn = combined;
+    } catch (err) {
+      if (!isEnoent(err)) {
+        throw err;
+      }
     }
   }
 

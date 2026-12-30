@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   ConnectedSandbox,
   NotFoundError,
+  ProtocolError,
   Sandbox,
   SandboxClient,
   TerminalStateError,
+  TransportError,
   ValidationError,
   openSandbox,
   withSandbox,
@@ -357,6 +359,88 @@ describe("SandboxClient — sandboxes & two-plane auth separation", () => {
           err.deletion?.["code"] === "Sandbox.Expired"
         );
       });
+    } finally {
+      await cpServer.close();
+    }
+  });
+
+  it("throws ProtocolError on empty server IDs / missing state, validates inputs, retries failed dispose, and honors pre-aborted polling", async () => {
+    let deleteAttempts = 0;
+    let getAttempts = 0;
+
+    const cpServer = await startMockServer((req, res) => {
+      if (req.method === "GET" && req.path === "/sandboxes/sb-bad-id") {
+        sendJson(res, 200, { request_id: "r1", data: { id: "   ", state: "running" } });
+        return;
+      }
+      if (req.method === "GET" && req.path === "/sandboxes/sb-no-state") {
+        sendJson(res, 200, { request_id: "r2", data: { id: "sb-no-state" } });
+        return;
+      }
+      if (req.method === "POST" && req.path === "/sandboxes") {
+        sendJson(res, 201, {
+          request_id: "r3",
+          data: {
+            id: "sb-disp",
+            sandbox_key: "k1",
+            domain: "sandbox.gmi.local",
+            sandbox_access_token: "dp-tok",
+            state: "running",
+          },
+        });
+        return;
+      }
+      if (req.method === "GET" && req.path === "/sandboxes/sb-disp") {
+        getAttempts += 1;
+        sendJson(res, 200, { request_id: "r4", data: { id: "sb-disp", state: "running" } });
+        return;
+      }
+      if (req.method === "DELETE" && req.path === "/sandboxes/sb-disp") {
+        deleteAttempts += 1;
+        if (deleteAttempts === 1) {
+          sendJson(res, 500, { code: "System.Temporary", message: "try again" });
+          return;
+        }
+        sendJson(res, 200, { request_id: "r5", data: { id: "sb-disp", state: "deleted" } });
+        return;
+      }
+      sendJson(res, 404, { code: "Resource.NotFound", message: "not found" });
+    });
+
+    try {
+      const client = new SandboxClient({
+        apiKey: "cp-key",
+        baseUrl: cpServer.url,
+        sleep: async () => {},
+        maxRetries: 0,
+      });
+
+      // P1-2: Malformed wire payloads throw ProtocolError, NOT ValidationError
+      await expect(client.sandboxes.get("sb-bad-id")).rejects.toThrow(ProtocolError);
+      await expect(client.sandboxes.get("sb-no-state")).rejects.toThrow(ProtocolError);
+
+      // P2-4: Whitespace templateId and NaN/float/negative timeoutSeconds throw ValidationError
+      await expect(client.sandboxes.create({ templateId: "   " })).rejects.toThrow(ValidationError);
+      await expect(client.sandboxes.setTimeout("sb-disp", Number.NaN)).rejects.toThrow(ValidationError);
+      await expect(client.sandboxes.setTimeout("sb-disp", 12.5)).rejects.toThrow(ValidationError);
+      await expect(client.sandboxes.setTimeout("sb-disp", -1)).rejects.toThrow(ValidationError);
+
+      // P1-10 & P2-1: client.sandboxes.open() retries dispose() after transient failure
+      const handle = await client.sandboxes.open({ templateId: "tpl-1" });
+      await expect(handle.dispose()).rejects.toThrow();
+      expect(deleteAttempts).toBe(1);
+      // Retry succeeds and subsequent concurrent calls are idempotent
+      await Promise.all([handle.dispose(), handle.dispose()]);
+      expect(deleteAttempts).toBe(2);
+
+      // P2-5: Pre-aborted signal in pollUntil makes 0 wasted HTTP requests
+      const beforeGets = getAttempts;
+      const aborted = new AbortController();
+      aborted.abort(new Error("already aborted"));
+      await expect(handle.sandbox.waitUntilRunning({ signal: aborted.signal })).rejects.toThrow(
+        TransportError,
+      );
+      expect(getAttempts).toBe(beforeGets);
     } finally {
       await cpServer.close();
     }

@@ -159,3 +159,33 @@ export function asOptionalEnum<const T extends readonly string[]>(
   }
   return asEnum(value, allowed, path);
 }
+
+export function decodeBrand<B extends string>(
+  value: unknown,
+  path: string,
+  brander: (raw: string) => string & { readonly __brand: B },
+): string & { readonly __brand: B } {
+  const raw = asString(value, path);
+  if (raw.trim().length === 0) {
+    throw new ProtocolError(`Expected non-empty string at ${path}`);
+  }
+  return brander(raw);
+}
+
+export function decodeOptionalBrand<B extends string>(
+  value: unknown,
+  path: string,
+  brander: (raw: string) => string & { readonly __brand: B },
+): (string & { readonly __brand: B }) | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const raw = asString(value, path);
+  if (raw.length === 0) {
+    return undefined;
+  }
+  if (raw.trim().length === 0) {
+    throw new ProtocolError(`Expected non-empty string at ${path}`);
+  }
+  return brander(raw);
+}

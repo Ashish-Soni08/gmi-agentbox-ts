@@ -1,8 +1,11 @@
+import { isRecord } from "./decode.js";
 import {
   ApiError,
   TransportError,
+  ValidationError,
   type TransportErrorPhase,
 } from "./errors.js";
+import { combineAbortSignals } from "./plane.js";
 import { assertValidHeaderValue, originOf } from "./validation.js";
 
 export const MAX_REDIRECTS = 5;
@@ -11,6 +14,14 @@ export const DEFAULT_MAX_RETRIES = 2;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_HEADERS = ["authorization", "cookie", "x-access-token"] as const;
+const PRE_WRITE_CONNECT_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
 
 export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -79,6 +90,13 @@ export interface HttpStreamResponse {
   readonly url: string;
 }
 
+interface PreparedRequest {
+  readonly parsedUrl: URL;
+  readonly targetUrl: string;
+  readonly baseHeaders: Headers;
+  readonly body: BodyInit | null;
+}
+
 export function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(
@@ -99,9 +117,10 @@ export function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export function buildUrl(baseUrl: string, path: string, query?: QueryParams): string {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-  const cleanPath = path.startsWith("/") ? path : `/${path}`;
-  const url = new URL(`${cleanBase}${cleanPath}`);
+  const url =
+    path.length === 0
+      ? new URL(baseUrl)
+      : new URL(`${baseUrl.replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`);
 
   if (query) {
     for (const [key, value] of Object.entries(query)) {
@@ -111,7 +130,7 @@ export function buildUrl(baseUrl: string, path: string, query?: QueryParams): st
           url.searchParams.append(key, item);
         }
       } else if (typeof value === "string") {
-        if (value.length > 0) {
+        if (value.length > 0 || key.startsWith("metadata[")) {
           url.searchParams.append(key, value);
         }
       } else {
@@ -122,55 +141,62 @@ export function buildUrl(baseUrl: string, path: string, query?: QueryParams): st
   return url.toString();
 }
 
+function extractErrorCode(error: unknown, depth = 0): string | undefined {
+  if (depth > 8 || error === null || error === undefined) {
+    return undefined;
+  }
+  if (error instanceof Error) {
+    const errWithCode = error as Error & { code?: unknown; cause?: unknown };
+    if (typeof errWithCode.code === "string") {
+      return errWithCode.code;
+    }
+    if (errWithCode.cause !== undefined) {
+      return extractErrorCode(errWithCode.cause, depth + 1);
+    }
+    return undefined;
+  }
+  if (isRecord(error)) {
+    if (typeof error["code"] === "string") {
+      return error["code"];
+    }
+    if (error["cause"] !== undefined) {
+      return extractErrorCode(error["cause"], depth + 1);
+    }
+  }
+  return undefined;
+}
+
 function classifyFetchError(error: unknown, isBodyRead: boolean): TransportError {
   if (error instanceof TransportError) {
     return error;
   }
 
-  let phase: TransportErrorPhase = isBodyRead ? "read" : "connect";
+  // Default to "read" so unknown or post-write socket drops (e.g. UND_ERR_SOCKET)
+  // are never mistaken for pre-write connect failures.
+  let phase: TransportErrorPhase = "read";
   const message = error instanceof Error ? error.message : String(error);
 
   if (!isBodyRead && error instanceof Error) {
-    const lower = message.toLowerCase();
     const causeCode = extractErrorCode(error);
-    if (
-      error.name === "TimeoutError" ||
-      error.name === "AbortError" ||
-      lower.includes("timeout") ||
-      lower.includes("timed out") ||
-      lower.includes("aborted") ||
-      causeCode === "UND_ERR_HEADERS_TIMEOUT" ||
-      causeCode === "UND_ERR_BODY_TIMEOUT" ||
-      causeCode === "ECONNRESET" ||
-      causeCode === "EPIPE"
-    ) {
-      phase = "read";
-    } else if (
-      causeCode === "ECONNREFUSED" ||
-      causeCode === "ENOTFOUND" ||
-      causeCode === "EAI_AGAIN" ||
-      causeCode === "UND_ERR_CONNECT_TIMEOUT" ||
-      lower.includes("connect") ||
-      lower.includes("dns") ||
-      lower.includes("enotfound") ||
-      lower.includes("econnrefused")
-    ) {
-      phase = "connect";
+    if (causeCode !== undefined) {
+      if (PRE_WRITE_CONNECT_CODES.has(causeCode)) {
+        phase = "connect";
+      }
+    } else if (error.name !== "TimeoutError" && error.name !== "AbortError") {
+      const lower = message.toLowerCase();
+      if (
+        lower.includes("econnrefused") ||
+        lower.includes("enotfound") ||
+        lower.includes("eai_again") ||
+        lower.includes("ehostunreach") ||
+        lower.includes("enetunreach")
+      ) {
+        phase = "connect";
+      }
     }
   }
 
   return new TransportError(message, { phase, cause: error });
-}
-
-function extractErrorCode(error: Error): string | undefined {
-  const errWithCode = error as Error & { code?: unknown; cause?: unknown };
-  if (typeof errWithCode.code === "string") {
-    return errWithCode.code;
-  }
-  if (errWithCode.cause instanceof Error) {
-    return extractErrorCode(errWithCode.cause);
-  }
-  return undefined;
 }
 
 function shouldRetryTransportError(
@@ -179,14 +205,14 @@ function shouldRetryTransportError(
   hasIdempotencyKey: boolean,
   callerAborted: boolean,
 ): boolean {
-  if (callerAborted) {
+  if (callerAborted || phase === null) {
     return false;
   }
   if (method === "GET" || method === "HEAD") {
     return true;
   }
   if (method === "DELETE") {
-    // Never retry DELETE on read timeout or write failures to avoid masking a succeeded delete with 404.
+    // Never retry DELETE on read/write failures to avoid masking a succeeded delete with 404.
     return phase === "connect";
   }
   if (phase === "connect") {
@@ -195,10 +221,7 @@ function shouldRetryTransportError(
   return hasIdempotencyKey;
 }
 
-function prepareBody(
-  options: HttpRequestOptions,
-  headers: Headers,
-): BodyInit | null {
+function prepareBody(options: HttpRequestOptions, headers: Headers): BodyInit | null {
   if (options.json !== undefined) {
     if (!headers.has("content-type")) {
       headers.set("content-type", "application/json");
@@ -214,20 +237,55 @@ function prepareBody(
   return options.body;
 }
 
+function prepareRequest(options: HttpRequestOptions): PreparedRequest {
+  let targetUrl: string;
+  try {
+    targetUrl = options.query ? buildUrl(options.url, "", options.query) : options.url;
+  } catch (cause) {
+    throw new TransportError(`Invalid request URL: ${options.url}`, { phase: null, cause });
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(targetUrl);
+  } catch (cause) {
+    throw new TransportError(`Invalid request URL: ${targetUrl}`, { phase: null, cause });
+  }
+
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new TransportError(`Unsupported URL scheme: ${parsedUrl.protocol}`, {
+      phase: null,
+    });
+  }
+
+  const baseHeaders = new Headers();
+  if (options.headers) {
+    for (const [k, v] of Object.entries(options.headers)) {
+      assertValidHeaderValue(v, `header "${k}"`);
+      baseHeaders.set(k, v);
+    }
+  }
+  if (options.idempotencyKey !== undefined && options.idempotencyKey.length > 0) {
+    assertValidHeaderValue(options.idempotencyKey, "idempotencyKey");
+    baseHeaders.set("Idempotency-Key", options.idempotencyKey);
+  }
+
+  const body = prepareBody(options, baseHeaders);
+  return {
+    parsedUrl,
+    targetUrl: parsedUrl.toString(),
+    baseHeaders,
+    body,
+  };
+}
+
 function buildCombinedSignal(
   timeoutMs: number | undefined,
   callerSignal: AbortSignal | undefined,
 ): AbortSignal | undefined {
-  const signals: AbortSignal[] = [];
-  if (timeoutMs !== undefined && timeoutMs > 0) {
-    signals.push(AbortSignal.timeout(timeoutMs));
-  }
-  if (callerSignal !== undefined) {
-    signals.push(callerSignal);
-  }
-  if (signals.length === 0) return undefined;
-  if (signals.length === 1) return signals[0];
-  return AbortSignal.any(signals);
+  const timeoutSignal =
+    timeoutMs !== undefined && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  return combineAbortSignals(timeoutSignal, callerSignal);
 }
 
 export class HttpTransport {
@@ -253,8 +311,27 @@ export class HttpTransport {
     this.errorParser = config.errorParser;
   }
 
+  /**
+   * Creates a zero-retry sibling transport inheriting this transport's fetch, timeout, and telemetry
+   * configuration (used for presigned staging uploads).
+   */
+  withOverrides(overrides: Partial<HttpTransportConfig>): HttpTransport {
+    return new HttpTransport({
+      fetch: overrides.fetch ?? this.fetchImpl,
+      timeoutMs: overrides.timeoutMs ?? this.defaultTimeoutMs,
+      maxRetries: overrides.maxRetries ?? this.maxRetries,
+      retryBaseDelayMs: overrides.retryBaseDelayMs ?? this.retryBaseDelayMs,
+      retryOnHttpStatus: overrides.retryOnHttpStatus ?? this.retryOnHttpStatus,
+      sleep: overrides.sleep ?? this.sleepFn,
+      random: overrides.random ?? this.randomFn,
+      onTelemetry: overrides.onTelemetry ?? this.onTelemetry,
+      errorParser: overrides.errorParser ?? this.errorParser,
+    });
+  }
+
   async request(options: HttpRequestOptions): Promise<HttpResponse> {
-    const targetUrl = options.query ? buildUrl(options.url, "", options.query) : options.url;
+    // Validate URL, headers, idempotencyKey, and serialize body once before entering retries.
+    const prepared = prepareRequest(options);
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     const hasIdempotencyKey =
       options.idempotencyKey !== undefined && options.idempotencyKey.length > 0;
@@ -265,15 +342,15 @@ export class HttpTransport {
       this.onTelemetry?.({
         type: "request_start",
         method: options.method,
-        url: targetUrl,
+        url: prepared.targetUrl,
         attempt,
       });
 
       try {
         const signal = buildCombinedSignal(timeoutMs, options.signal);
         const { response, finalUrl } = await this.executeWithRedirects(
-          options,
-          targetUrl,
+          options.method,
+          prepared,
           signal,
         );
 
@@ -286,21 +363,14 @@ export class HttpTransport {
         }
 
         const durationMs = Date.now() - startTime;
-        this.onTelemetry?.({
-          type: "request_end",
-          method: options.method,
-          url: finalUrl,
-          attempt,
-          statusCode: response.status,
-          durationMs,
-        });
 
         if (response.status >= 300) {
           const apiError = this.errorParser(response.status, bodyBytes);
+          const isRetryableStatus =
+            response.status === 429 || (response.status >= 500 && response.status !== 501);
           const canRetryStatus =
             attempt < totalAttempts &&
-            response.status !== 501 &&
-            response.status >= 429 &&
+            isRetryableStatus &&
             !(options.signal?.aborted ?? false) &&
             this.retryOnHttpStatus(response.status, attempt);
 
@@ -311,13 +381,33 @@ export class HttpTransport {
               url: finalUrl,
               attempt,
               statusCode: response.status,
+              durationMs,
               error: apiError,
             });
             await this.backoff(attempt, options.signal);
             continue;
           }
+
+          this.onTelemetry?.({
+            type: "request_error",
+            method: options.method,
+            url: finalUrl,
+            attempt,
+            statusCode: response.status,
+            durationMs,
+            error: apiError,
+          });
           throw apiError;
         }
+
+        this.onTelemetry?.({
+          type: "request_end",
+          method: options.method,
+          url: finalUrl,
+          attempt,
+          statusCode: response.status,
+          durationMs,
+        });
 
         return {
           status: response.status,
@@ -326,15 +416,7 @@ export class HttpTransport {
           url: finalUrl,
         };
       } catch (error) {
-        if (error instanceof ApiError) {
-          this.onTelemetry?.({
-            type: "request_error",
-            method: options.method,
-            url: targetUrl,
-            attempt,
-            statusCode: error.statusCode,
-            error,
-          });
+        if (error instanceof ApiError || error instanceof ValidationError) {
           throw error;
         }
 
@@ -352,8 +434,9 @@ export class HttpTransport {
           this.onTelemetry?.({
             type: "request_retry",
             method: options.method,
-            url: targetUrl,
+            url: prepared.targetUrl,
             attempt,
+            durationMs: Date.now() - startTime,
             error: transportError,
           });
           await this.backoff(attempt, options.signal);
@@ -363,8 +446,9 @@ export class HttpTransport {
         this.onTelemetry?.({
           type: "request_error",
           method: options.method,
-          url: targetUrl,
+          url: prepared.targetUrl,
           attempt,
+          durationMs: Date.now() - startTime,
           error: transportError,
         });
         throw transportError;
@@ -375,11 +459,11 @@ export class HttpTransport {
   }
 
   async requestStream(options: HttpRequestOptions): Promise<HttpStreamResponse> {
-    const targetUrl = options.query ? buildUrl(options.url, "", options.query) : options.url;
+    const prepared = prepareRequest(options);
     // Streaming requests deliberately omit per-request timeout so long-lived SSE streams are not cut.
     const { response, finalUrl } = await this.executeWithRedirects(
-      options,
-      targetUrl,
+      options.method,
+      prepared,
       options.signal,
     );
 
@@ -406,38 +490,15 @@ export class HttpTransport {
   }
 
   private async executeWithRedirects(
-    options: HttpRequestOptions,
-    initialUrl: string,
+    initialMethod: HttpMethod,
+    prepared: PreparedRequest,
     signal: AbortSignal | undefined,
   ): Promise<{ response: Response; finalUrl: string }> {
-    let parsedCurrent: URL;
-    try {
-      parsedCurrent = new URL(initialUrl);
-    } catch (cause) {
-      throw new TransportError(`Invalid request URL: ${initialUrl}`, { phase: "connect", cause });
-    }
-    if (parsedCurrent.protocol !== "http:" && parsedCurrent.protocol !== "https:") {
-      throw new TransportError(`Unsupported URL scheme: ${parsedCurrent.protocol}`, {
-        phase: "connect",
-      });
-    }
-
-    const originalOrigin = originOf(parsedCurrent);
-    const headers = new Headers();
-    if (options.headers) {
-      for (const [k, v] of Object.entries(options.headers)) {
-        assertValidHeaderValue(v, `header "${k}"`);
-        headers.set(k, v);
-      }
-    }
-    if (options.idempotencyKey !== undefined && options.idempotencyKey.length > 0) {
-      assertValidHeaderValue(options.idempotencyKey, "idempotencyKey");
-      headers.set("Idempotency-Key", options.idempotencyKey);
-    }
-
-    let method: HttpMethod = options.method;
-    let body = prepareBody(options, headers);
-    let currentUrl = parsedCurrent.toString();
+    const originalOrigin = originOf(prepared.parsedUrl);
+    const headers = new Headers(prepared.baseHeaders);
+    let method: HttpMethod = initialMethod;
+    let body = prepared.body;
+    let currentUrl = prepared.targetUrl;
 
     for (let redirects = 0; ; redirects += 1) {
       let response: Response;
@@ -475,7 +536,7 @@ export class HttpTransport {
       }
 
       if (redirects >= MAX_REDIRECTS) {
-        throw new TransportError(`Stopped after ${MAX_REDIRECTS} redirects`, { phase: "connect" });
+        throw new TransportError(`Stopped after ${MAX_REDIRECTS} redirects`, { phase: null });
       }
 
       let nextParsed: URL;
@@ -483,14 +544,14 @@ export class HttpTransport {
         nextParsed = new URL(location, currentUrl);
       } catch (cause) {
         throw new TransportError(`Invalid redirect Location URL: ${location}`, {
-          phase: "connect",
+          phase: null,
           cause,
         });
       }
 
       if (nextParsed.protocol !== "http:" && nextParsed.protocol !== "https:") {
         throw new TransportError(`Unsupported redirect scheme "${nextParsed.protocol}"`, {
-          phase: "connect",
+          phase: null,
         });
       }
 

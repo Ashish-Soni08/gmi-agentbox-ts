@@ -1,22 +1,17 @@
-import { asAgentSlug, type AgentId, type AgentSlug, type BuildId } from "../core/brands.js";
+import type { AgentId, AgentSlug, BuildId } from "../core/brands.js";
 import { asArray, asRecord, parseJsonBytes } from "../core/decode.js";
-import { buildUrl, type QueryParams } from "../core/http.js";
+import type { QueryParams } from "../core/http.js";
+import { withMetadataQuery, type PlaneClient } from "../core/plane.js";
 import { assertPositiveInteger, encodePathSegment } from "../core/validation.js";
-import type { AgentBoxDeps } from "./catalog.js";
 import {
   decodeAgentBoxBuildLogPage,
   decodeAgentBoxPage,
   decodeAgentBoxSandboxRecord,
-  decodeAgentBoxSnapshotRecord,
   decodeAgentBoxTemplateBuild,
   decodeAgentRecord,
 } from "./decoders.js";
 import { AgentBoxSandbox, type AgentBoxSandboxCollection } from "./sandboxes.js";
-import type {
-  AgentBoxSnapshot,
-  AgentBoxSnapshotCollection,
-  SnapshotListSource,
-} from "./snapshots.js";
+import type { AgentBoxSnapshot, AgentBoxSnapshotCollection } from "./snapshots.js";
 import type {
   AgentBoxBuildLogPage,
   AgentBoxBuildLogParams,
@@ -134,17 +129,17 @@ export class Agent {
   }
 }
 
-export class AgentCollection implements SnapshotListSource {
-  private readonly deps: AgentBoxDeps;
+export class AgentCollection {
+  private readonly plane: PlaneClient;
   readonly sandboxes: AgentBoxSandboxCollection;
   private readonly snapshots: AgentBoxSnapshotCollection;
 
   constructor(
-    deps: AgentBoxDeps,
+    plane: PlaneClient,
     sandboxes: AgentBoxSandboxCollection,
     snapshots: AgentBoxSnapshotCollection,
   ) {
-    this.deps = deps;
+    this.plane = plane;
     this.sandboxes = sandboxes;
     this.snapshots = snapshots;
   }
@@ -182,10 +177,7 @@ export class AgentCollection implements SnapshotListSource {
       body["start_cmd"] = input.startCmd;
     }
 
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, "/deployments"),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("POST", "/deployments", {
       json: body,
       signal: input.signal,
     });
@@ -199,10 +191,8 @@ export class AgentCollection implements SnapshotListSource {
   }): Promise<AgentBoxPage<Agent>> {
     const page = params?.page ?? 1;
     const pageSize = params?.pageSize ?? 20;
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/deployments", { page, page_size: pageSize }),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", "/deployments", {
+      query: { page, page_size: pageSize },
       signal: params?.signal,
     });
     const decoded = decodeAgentBoxPage(
@@ -220,10 +210,7 @@ export class AgentCollection implements SnapshotListSource {
 
   async get(slug: AgentSlug | string, options?: AgentBoxRequestOptions): Promise<Agent> {
     const encodedSlug = encodePathSegment(slug, "agentSlug");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", `/deployments/${encodedSlug}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -236,10 +223,7 @@ export class AgentCollection implements SnapshotListSource {
     options?: AgentBoxRequestOptions,
   ): Promise<Agent> {
     const encodedSlug = encodePathSegment(slug, "agentSlug");
-    const resp = await this.deps.transport.request({
-      method: "PATCH",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("PATCH", `/deployments/${encodedSlug}`, {
       json: patch,
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
@@ -252,10 +236,7 @@ export class AgentCollection implements SnapshotListSource {
 
   async delete(slug: AgentSlug | string, options?: AgentBoxRequestOptions): Promise<void> {
     const encodedSlug = encodePathSegment(slug, "agentSlug");
-    await this.deps.transport.request({
-      method: "DELETE",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}`),
-      headers: this.deps.authHeaders(),
+    await this.plane.request("DELETE", `/deployments/${encodedSlug}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -268,19 +249,9 @@ export class AgentCollection implements SnapshotListSource {
     const encodedSlug = encodePathSegment(slug, "agentSlug");
     const page = params?.page ?? 1;
     const pageSize = params?.pageSize ?? 20;
-    const query: Record<string, string | number | undefined> = {
-      page,
-      page_size: pageSize,
-    };
-    if (params?.metadata) {
-      for (const [k, v] of Object.entries(params.metadata)) {
-        query[`metadata[${k}]`] = v;
-      }
-    }
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}/tasks`, query as QueryParams),
-      headers: this.deps.authHeaders(),
+    const query = withMetadataQuery({ page, page_size: pageSize }, params?.metadata);
+    const resp = await this.plane.request("GET", `/deployments/${encodedSlug}/tasks`, {
+      query,
       signal: params?.signal,
     });
     const decoded = decodeAgentBoxPage(
@@ -301,17 +272,15 @@ export class AgentCollection implements SnapshotListSource {
     options?: AgentBoxRequestOptions,
   ): Promise<readonly AgentBoxTemplateBuild[]> {
     const encodedSlug = encodePathSegment(slug, "agentSlug");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}/builds`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", `/deployments/${encodedSlug}/builds`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
     const root = asRecord(parseJsonBytes(resp.body, "listBuilds"), "listBuilds");
-    const arr = root["builds"] === undefined || root["builds"] === null
-      ? []
-      : asArray(root["builds"], "listBuilds.builds");
+    const arr =
+      root["builds"] === undefined || root["builds"] === null
+        ? []
+        : asArray(root["builds"], "listBuilds.builds");
     return arr.map((item, idx) => decodeAgentBoxTemplateBuild(item, `listBuilds.builds[${idx}]`));
   }
 
@@ -322,13 +291,14 @@ export class AgentCollection implements SnapshotListSource {
   ): Promise<AgentBoxTemplateBuild> {
     const encodedSlug = encodePathSegment(slug, "agentSlug");
     const encodedBuildId = encodePathSegment(buildId, "buildId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}/builds/${encodedBuildId}`),
-      headers: this.deps.authHeaders(),
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-    });
+    const resp = await this.plane.request(
+      "GET",
+      `/deployments/${encodedSlug}/builds/${encodedBuildId}`,
+      {
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      },
+    );
     return decodeAgentBoxTemplateBuild(parseJsonBytes(resp.body, "getBuild"), "getBuild");
   }
 
@@ -346,16 +316,14 @@ export class AgentCollection implements SnapshotListSource {
       limit,
       level: params?.level,
     };
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(
-        this.deps.baseUrl,
-        `/deployments/${encodedSlug}/builds/${encodedBuildId}/logs`,
+    const resp = await this.plane.request(
+      "GET",
+      `/deployments/${encodedSlug}/builds/${encodedBuildId}/logs`,
+      {
         query,
-      ),
-      headers: this.deps.authHeaders(),
-      signal: params?.signal,
-    });
+        signal: params?.signal,
+      },
+    );
     return decodeAgentBoxBuildLogPage(resp.body);
   }
 
@@ -363,23 +331,6 @@ export class AgentCollection implements SnapshotListSource {
     slug: AgentSlug | string,
     options?: AgentBoxRequestOptions,
   ): Promise<readonly AgentBoxSnapshot[]> {
-    const encodedSlug = encodePathSegment(slug, "agentSlug");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/deployments/${encodedSlug}/snapshots`),
-      headers: this.deps.authHeaders(),
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-    });
-    const root = asRecord(parseJsonBytes(resp.body, "listSnapshots"), "listSnapshots");
-    const arr = root["snapshots"] === undefined || root["snapshots"] === null
-      ? []
-      : asArray(root["snapshots"], "listSnapshots.snapshots");
-    const brandSlug = asAgentSlug(slug);
-    return arr.map((item, idx) =>
-      this.snapshots.wrap(
-        decodeAgentBoxSnapshotRecord(item, `listSnapshots.snapshots[${idx}]`, brandSlug),
-      ),
-    );
+    return this.snapshots.listByAgent(slug, options);
   }
 }

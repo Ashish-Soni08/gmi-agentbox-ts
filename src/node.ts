@@ -2,6 +2,7 @@ export {
   createDockerignoreMatcher,
   parseDockerignore,
   rewriteDockerfileContextPaths,
+  type DockerignoreMatcher,
   type DockerignoreRule,
 } from "./node/dockerignore.js";
 export {

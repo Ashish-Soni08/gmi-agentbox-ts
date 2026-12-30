@@ -12,6 +12,7 @@ import {
   asBoolean,
   asNullableNumber,
   asNumber,
+  asOptionalArray,
   asOptionalBoolean,
   asOptionalNumber,
   asOptionalRecord,
@@ -20,8 +21,11 @@ import {
   asRecord,
   asString,
   asStringArray,
+  decodeBrand,
+  decodeOptionalBrand,
   parseJsonBytes,
 } from "../core/decode.js";
+import { ProtocolError } from "../core/errors.js";
 import type {
   AgentBoxBuildLogEntry,
   AgentBoxBuildLogPage,
@@ -44,17 +48,19 @@ export function decodeEligibility(body: Uint8Array): Eligibility {
   const rec = asRecord(parseJsonBytes(body, "eligibility"), "eligibility");
   const eligible = asOptionalBoolean(rec["eligible"], "eligibility.eligible") ?? false;
   const dcRaw = rec["dataCenters"] ?? rec["data_centers"];
-  const dataCenters = dcRaw !== undefined && dcRaw !== null
-    ? asStringArray(dcRaw, "eligibility.dataCenters")
-    : [];
+  const dataCenters =
+    dcRaw !== undefined && dcRaw !== null
+      ? asStringArray(dcRaw, "eligibility.dataCenters")
+      : [];
   return { eligible, dataCenters, raw: rec };
 }
 
 export function decodeIdcList(body: Uint8Array): readonly Idc[] {
   const rec = asRecord(parseJsonBytes(body, "listIdcs"), "listIdcs");
-  const arr = rec["idcs"] === undefined || rec["idcs"] === null
-    ? []
-    : asArray(rec["idcs"], "listIdcs.idcs");
+  const arr =
+    rec["idcs"] === undefined || rec["idcs"] === null
+      ? []
+      : asArray(rec["idcs"], "listIdcs.idcs");
   return arr.map((item, idx) => {
     const r = asRecord(item, `listIdcs.idcs[${idx}]`);
     const idcId =
@@ -68,9 +74,10 @@ export function decodeIdcList(body: Uint8Array): readonly Idc[] {
 
 export function decodeProductList(body: Uint8Array): readonly AgentBoxProduct[] {
   const rec = asRecord(parseJsonBytes(body, "listProducts"), "listProducts");
-  const arr = rec["products"] === undefined || rec["products"] === null
-    ? []
-    : asArray(rec["products"], "listProducts.products");
+  const arr =
+    rec["products"] === undefined || rec["products"] === null
+      ? []
+      : asArray(rec["products"], "listProducts.products");
   return arr.map((item, idx) => {
     const r = asRecord(item, `listProducts.products[${idx}]`);
     const instanceType =
@@ -84,18 +91,14 @@ export function decodeProductList(body: Uint8Array): readonly AgentBoxProduct[] 
 
 export function decodeAgentRecord(raw: unknown, path: string): AgentRecord {
   const rec = asRecord(raw, path);
-  const idRaw = asString(rec["id"], `${path}.id`);
-  const slugRaw = asString(rec["slug"], `${path}.slug`);
-  const envRaw = rec["env"];
-  const env = Array.isArray(envRaw) ? envRaw : [];
-  const missing = asOptionalBoolean(
-    rec["upstream_template_missing"],
-    `${path}.upstream_template_missing`,
-  ) ?? false;
+  const env = asOptionalArray(rec["env"], `${path}.env`) ?? [];
+  const missing =
+    asOptionalBoolean(rec["upstream_template_missing"], `${path}.upstream_template_missing`) ??
+    false;
 
   return {
-    id: asAgentId(idRaw),
-    slug: asAgentSlug(slugRaw),
+    id: decodeBrand(rec["id"], `${path}.id`, asAgentId),
+    slug: decodeBrand(rec["slug"], `${path}.slug`, asAgentSlug),
     title: asOptionalString(rec["title"], `${path}.title`) ?? "",
     idc: asOptionalString(rec["idc"], `${path}.idc`) ?? "",
     imageUrl: asOptionalString(rec["image_url"], `${path}.image_url`) ?? "",
@@ -120,13 +123,14 @@ export function decodeAgentBoxPage<T>(
   decodeItem: (item: unknown, path: string) => T,
 ): AgentBoxPage<T> {
   const rec = asRecord(parseJsonBytes(body, context), context);
-  const rawItems = rec["items"] === undefined || rec["items"] === null
-    ? []
-    : asArray(rec["items"], `${context}.items`);
+  const rawItems =
+    rec["items"] === undefined || rec["items"] === null
+      ? []
+      : asArray(rec["items"], `${context}.items`);
   const items = rawItems.map((item, idx) => decodeItem(item, `${context}.items[${idx}]`));
   const total = asOptionalNumber(rec["total"], `${context}.total`) ?? items.length;
-  const page = asOptionalNumber(rec["page"], `${context}.page`) || defaultPage;
-  const pageSize = asOptionalNumber(rec["page_size"], `${context}.page_size`) || defaultPageSize;
+  const page = asOptionalNumber(rec["page"], `${context}.page`) ?? defaultPage;
+  const pageSize = asOptionalNumber(rec["page_size"], `${context}.page_size`) ?? defaultPageSize;
   return { items, total, page, pageSize };
 }
 
@@ -134,7 +138,7 @@ export function decodeAgentBoxTemplateBuild(raw: unknown, path: string): AgentBo
   const rec = asRecord(raw, path);
   const failRec = asOptionalRecord(rec["failure"], `${path}.failure`);
   return {
-    id: asBuildId(asString(rec["id"], `${path}.id`)),
+    id: decodeBrand(rec["id"], `${path}.id`, asBuildId),
     templateId: asOptionalString(rec["template_id"], `${path}.template_id`) ?? "",
     status: asString(rec["status"], `${path}.status`),
     trigger: asOptionalString(rec["trigger"], `${path}.trigger`) ?? "",
@@ -154,9 +158,10 @@ export function decodeAgentBoxTemplateBuild(raw: unknown, path: string): AgentBo
 
 export function decodeAgentBoxBuildLogPage(body: Uint8Array): AgentBoxBuildLogPage {
   const rec = asRecord(parseJsonBytes(body, "buildLogs"), "buildLogs");
-  const rawEntries = rec["entries"] === undefined || rec["entries"] === null
-    ? []
-    : asArray(rec["entries"], "buildLogs.entries");
+  const rawEntries =
+    rec["entries"] === undefined || rec["entries"] === null
+      ? []
+      : asArray(rec["entries"], "buildLogs.entries");
   const entries: AgentBoxBuildLogEntry[] = rawEntries.map((item, idx) => {
     const r = asRecord(item, `buildLogs.entries[${idx}]`);
     return {
@@ -175,23 +180,22 @@ export function decodeAgentBoxBuildLogPage(body: Uint8Array): AgentBoxBuildLogPa
 
 export function decodeAgentBoxSandboxRecord(raw: unknown, path: string): AgentBoxSandboxRecord {
   const rec = asRecord(raw, path);
-  const idRaw = asString(rec["id"], `${path}.id`);
   const status =
     asOptionalString(rec["task_status"], `${path}.task_status`) ??
-    asOptionalString(rec["status"], `${path}.status`) ??
-    "";
-  const agentIdRaw = asOptionalString(rec["deployment_id"], `${path}.deployment_id`);
-  const agentSlugRaw = asOptionalString(rec["deployment_slug"], `${path}.deployment_slug`);
-  const sourceSnapRaw = asOptionalString(rec["source_snapshot_id"], `${path}.source_snapshot_id`);
+    asOptionalString(rec["status"], `${path}.status`);
+  if (status === undefined || status.trim().length === 0) {
+    throw new ProtocolError(`Expected non-empty status or task_status at ${path}`);
+  }
+
   const pauseRec = asOptionalRecord(rec["pause"], `${path}.pause`);
   const capsRec = asOptionalRecord(rec["capabilities"], `${path}.capabilities`) ?? {};
 
   return {
-    id: asSandboxId(idRaw),
+    id: decodeBrand(rec["id"], `${path}.id`, asSandboxId),
     status,
     endpointUrl: asOptionalString(rec["endpoint_url"], `${path}.endpoint_url`) ?? "",
-    agentId: agentIdRaw && agentIdRaw.length > 0 ? asAgentId(agentIdRaw) : undefined,
-    agentSlug: agentSlugRaw && agentSlugRaw.length > 0 ? asAgentSlug(agentSlugRaw) : undefined,
+    agentId: decodeOptionalBrand(rec["deployment_id"], `${path}.deployment_id`, asAgentId),
+    agentSlug: decodeOptionalBrand(rec["deployment_slug"], `${path}.deployment_slug`, asAgentSlug),
     displayName: asOptionalString(rec["display_name"], `${path}.display_name`) ?? "",
     instanceType: asOptionalString(rec["instance_type"], `${path}.instance_type`) ?? "",
     idcName: asOptionalString(rec["idc_name"], `${path}.idc_name`) ?? "",
@@ -202,8 +206,11 @@ export function decodeAgentBoxSandboxRecord(raw: unknown, path: string): AgentBo
     expiresAt: asOptionalString(rec["expires_at"], `${path}.expires_at`) ?? "",
     expiryPinned: asOptionalBoolean(rec["expiry_pinned"], `${path}.expiry_pinned`) ?? false,
     metadata: asOptionalStringRecord(rec["metadata"], `${path}.metadata`),
-    sourceSnapshotId:
-      sourceSnapRaw && sourceSnapRaw.length > 0 ? asSnapshotId(sourceSnapRaw) : undefined,
+    sourceSnapshotId: decodeOptionalBrand(
+      rec["source_snapshot_id"],
+      `${path}.source_snapshot_id`,
+      asSnapshotId,
+    ),
     pausedAt:
       (pauseRec ? asOptionalString(pauseRec["paused_at"], `${path}.pause.paused_at`) : undefined) ??
       asOptionalString(rec["paused_at"], `${path}.paused_at`) ??
@@ -220,12 +227,16 @@ export function decodeAgentBoxSandboxRecord(raw: unknown, path: string): AgentBo
 
 export function decodeAgentBoxExecution(body: Uint8Array, statusCode: number): AgentBoxExecution {
   const rec = asRecord(parseJsonBytes(body, "agentboxExecution"), "agentboxExecution");
-  const idRaw =
-    asOptionalString(rec["execution_id"], "agentboxExecution.execution_id") ??
-    asString(rec["id"], "agentboxExecution.id");
+  const idRaw = rec["execution_id"] ?? rec["id"];
+  const idPath =
+    rec["execution_id"] !== undefined ? "agentboxExecution.execution_id" : "agentboxExecution.id";
+  const status = asString(rec["status"], "agentboxExecution.status");
+  if (status.trim().length === 0) {
+    throw new ProtocolError("Expected non-empty string at agentboxExecution.status");
+  }
   return {
-    id: asExecutionId(idRaw),
-    status: asOptionalString(rec["status"], "agentboxExecution.status") ?? "",
+    id: decodeBrand(idRaw, idPath, asExecutionId),
+    status,
     exitCode: asNullableNumber(rec["exit_code"], "agentboxExecution.exit_code"),
     stdout: asOptionalString(rec["stdout"], "agentboxExecution.stdout") ?? "",
     stderr: asOptionalString(rec["stderr"], "agentboxExecution.stderr") ?? "",
@@ -237,25 +248,25 @@ export function decodeAgentBoxExecution(body: Uint8Array, statusCode: number): A
 export function decodeAgentBoxExpiry(body: Uint8Array): AgentBoxSandboxExpiry {
   const rec = asRecord(parseJsonBytes(body, "setTimeout"), "setTimeout");
   return {
-    taskId: asSandboxId(asString(rec["task_id"], "setTimeout.task_id")),
-    expiresAt: asOptionalString(rec["expires_at"], "setTimeout.expires_at") ?? "",
-    expiryPinned: asOptionalBoolean(rec["expiry_pinned"], "setTimeout.expiry_pinned") ?? true,
+    taskId: decodeBrand(rec["task_id"], "setTimeout.task_id", asSandboxId),
+    expiresAt: asString(rec["expires_at"], "setTimeout.expires_at"),
+    expiryPinned: asBoolean(rec["expiry_pinned"], "setTimeout.expiry_pinned"),
   };
 }
 
 export function decodeAgentBoxPause(body: Uint8Array): AgentBoxSandboxPause {
   const rec = asRecord(parseJsonBytes(body, "pause"), "pause");
   return {
-    taskId: asSandboxId(asString(rec["task_id"], "pause.task_id")),
-    state: asOptionalString(rec["state"], "pause.state") ?? "pausing",
+    taskId: decodeBrand(rec["task_id"], "pause.task_id", asSandboxId),
+    state: asString(rec["state"], "pause.state"),
   };
 }
 
 export function decodeAgentBoxResume(body: Uint8Array): AgentBoxSandboxResume {
   const rec = asRecord(parseJsonBytes(body, "resume"), "resume");
   return {
-    taskId: asSandboxId(asString(rec["task_id"], "resume.task_id")),
-    state: asOptionalString(rec["state"], "resume.state") ?? "resuming",
+    taskId: decodeBrand(rec["task_id"], "resume.task_id", asSandboxId),
+    state: asString(rec["state"], "resume.state"),
     expiryPinned: asOptionalBoolean(rec["expiry_pinned"], "resume.expiry_pinned") ?? false,
   };
 }
@@ -266,20 +277,20 @@ export function decodeAgentBoxSnapshotRecord(
   agentSlug?: AgentSlug,
 ): AgentBoxSnapshotRecord {
   const rec = asRecord(raw, path);
-  const idRaw = asString(rec["id"], `${path}.id`);
-  const agentIdRaw = asOptionalString(rec["deployment_id"], `${path}.deployment_id`);
-  const sourceSandboxRaw = asOptionalString(rec["source_task_id"], `${path}.source_task_id`);
 
   return {
-    id: asSnapshotId(idRaw),
+    id: decodeBrand(rec["id"], `${path}.id`, asSnapshotId),
     name: asOptionalString(rec["name"], `${path}.name`) ?? "",
-    status: asOptionalString(rec["status"], `${path}.status`) ?? "",
+    status: asString(rec["status"], `${path}.status`),
     statusReason: asOptionalString(rec["status_reason"], `${path}.status_reason`) ?? "",
     failureCode: asOptionalString(rec["failure_code"], `${path}.failure_code`) ?? "",
-    agentId: agentIdRaw && agentIdRaw.length > 0 ? asAgentId(agentIdRaw) : undefined,
+    agentId: decodeOptionalBrand(rec["deployment_id"], `${path}.deployment_id`, asAgentId),
     agentSlug,
-    sourceSandboxId:
-      sourceSandboxRaw && sourceSandboxRaw.length > 0 ? asSandboxId(sourceSandboxRaw) : undefined,
+    sourceSandboxId: decodeOptionalBrand(
+      rec["source_task_id"],
+      `${path}.source_task_id`,
+      asSandboxId,
+    ),
     idcName: asOptionalString(rec["idc_name"], `${path}.idc_name`) ?? "",
     productName: asOptionalString(rec["product_name"], `${path}.product_name`) ?? "",
     vcpu: asOptionalNumber(rec["vcpu"], `${path}.vcpu`) ?? 0,
@@ -296,7 +307,7 @@ export function decodeAgentBoxSnapshotRecord(
 export function decodeAgentBoxSnapshotDeletion(body: Uint8Array): AgentBoxSnapshotDeletion {
   const rec = asRecord(parseJsonBytes(body, "deleteSnapshot"), "deleteSnapshot");
   return {
-    snapshotId: asSnapshotId(asString(rec["snapshot_id"], "deleteSnapshot.snapshot_id")),
-    status: asOptionalString(rec["status"], "deleteSnapshot.status") ?? "deleting",
+    snapshotId: decodeBrand(rec["snapshot_id"], "deleteSnapshot.snapshot_id", asSnapshotId),
+    status: asString(rec["status"], "deleteSnapshot.status"),
   };
 }

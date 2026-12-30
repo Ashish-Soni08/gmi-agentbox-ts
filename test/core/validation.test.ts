@@ -33,5 +33,8 @@ describe("Security & input validation", () => {
     expect(() => validateSandboxPath("/workspace/./file")).toThrow(ValidationError);
     expect(() => validateSandboxPath("/workspace/%2e%2e/etc/passwd")).toThrow(ValidationError);
     expect(() => validateSandboxPath("/workspace/%ZZ/file")).toThrow(ValidationError);
+    expect(() => validateSandboxPath("%2Fetc/passwd")).toThrow(ValidationError);
+    expect(() => validateSandboxPath("/tmp/a\x00b")).toThrow(ValidationError);
+    expect(() => validateSandboxPath("/tmp/a%00b")).toThrow(ValidationError);
   });
 });

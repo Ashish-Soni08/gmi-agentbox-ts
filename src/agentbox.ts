@@ -6,12 +6,8 @@ export {
   withAgentBoxSandbox,
   type DisposableAgentBoxSandbox,
 } from "./agentbox/lifecycle.js";
-export {
-  AgentBoxSandbox,
-  AgentBoxSandboxCollection,
-  AgentBoxShellSession,
-  decodeAgentBoxShellMessage,
-} from "./agentbox/sandboxes.js";
+export { AgentBoxSandbox, AgentBoxSandboxCollection } from "./agentbox/sandboxes.js";
+export { AgentBoxShellSession, decodeAgentBoxShellMessage } from "./agentbox/shell.js";
 export { AgentBoxSnapshot, AgentBoxSnapshotCollection } from "./agentbox/snapshots.js";
 export type {
   AgentBoxBuildLogEntry,

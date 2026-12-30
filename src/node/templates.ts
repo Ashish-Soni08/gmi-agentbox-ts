@@ -1,8 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { GmiError, TransportError, ValidationError } from "../core/errors.js";
-import type { FetchLike } from "../core/http.js";
+import { ApiError, GmiError, TransportError, ValidationError } from "../core/errors.js";
+import type { FetchLike, HttpMethod } from "../core/http.js";
+import { combineAbortSignals } from "../core/plane.js";
 import type { SandboxClient } from "../sandbox/client.js";
+import { assertValidTemplateCreateParams } from "../sandbox/templates.js";
 import type {
   ResourceSelection,
   SandboxDefaultUser,
@@ -12,6 +14,17 @@ import type {
 } from "../sandbox/types.js";
 import { createDockerignoreMatcher, rewriteDockerfileContextPaths } from "./dockerignore.js";
 import { DEFAULT_MAX_UNPACKED_BYTES, packDirectoryToTarGz } from "./tar.js";
+
+const ALLOWED_UPLOAD_METHODS = new Set<HttpMethod>(["PUT", "POST", "PATCH"]);
+
+function isEnoent(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { readonly code?: unknown }).code === "ENOENT"
+  );
+}
 
 export interface CreateTemplateFromDockerfileDirInput {
   readonly name: string;
@@ -45,24 +58,31 @@ export interface DockerfileTemplateBuildResult {
 
 /**
  * Runs the Sandbox API v2 split Dockerfile + build-context upload flow:
- * 1. Reads Dockerfile and honors `.dockerignore` when packing `contextDir` into <=512 MiB `.tar.gz`.
+ * 1. Validates inputs and Dockerfile, honors `.dockerignore` when packing `contextDir` into <=512 MiB `.tar.gz`.
  * 2. Creates the template without `build` (producing an initial `waiting` build).
- * 3. Initializes staging upload (`POST /templates/{id}/files`), PUTs the `.tar.gz`, and waits for `ready`.
+ * 3. Initializes staging upload (`POST /templates/{id}/files`), uploads the `.tar.gz` through `HttpTransport`, and waits for `ready`.
  * 4. Rewrites relative `COPY`/`ADD` instructions to `contextDestination` and starts the build.
  */
 export async function createTemplateFromDockerfileDir(
   client: SandboxClient,
   input: CreateTemplateFromDockerfileDirInput,
 ): Promise<DockerfileTemplateBuildResult> {
+  // Validate template parameters and Dockerfile before packing up to 512 MiB of disk.
+  assertValidTemplateCreateParams(input.name, input.idempotencyKey);
+
+  const destination = input.contextDestination ?? "/tmp/gmi-build-context";
   const dockerfilePath = path.join(input.contextDir, input.dockerfileName ?? "Dockerfile");
   const rawDockerfile = await fs.readFile(dockerfilePath, "utf8");
+  const rewrittenDockerfile = rewriteDockerfileContextPaths(rawDockerfile, destination);
 
   let ignoreFn: ((rel: string) => boolean) | undefined;
   try {
     const diText = await fs.readFile(path.join(input.contextDir, ".dockerignore"), "utf8");
     ignoreFn = createDockerignoreMatcher(diText);
-  } catch {
-    // No .dockerignore present
+  } catch (err) {
+    if (!isEnoent(err)) {
+      throw err;
+    }
   }
 
   const packed = await packDirectoryToTarGz(input.contextDir, {
@@ -93,36 +113,58 @@ export async function createTemplateFromDockerfileDir(
     signal: input.signal,
   });
 
-  const uploadUrl = new URL(uploadInit.upload.url);
+  let uploadUrl: URL;
+  try {
+    uploadUrl = new URL(uploadInit.upload.url);
+  } catch (cause) {
+    throw new ValidationError(`Invalid staging upload URL: "${uploadInit.upload.url}"`, { cause });
+  }
   if (uploadUrl.protocol !== "http:" && uploadUrl.protocol !== "https:") {
     throw new ValidationError(`Unsupported staging upload URL scheme: ${uploadUrl.protocol}`);
   }
 
-  const fetchImpl = input.fetch ?? globalThis.fetch;
-  const uploadResp = await fetchImpl(uploadInit.upload.url, {
-    method: uploadInit.upload.method || "PUT",
-    headers: {
-      "Content-Type": "application/gzip",
-      ...uploadInit.upload.headers,
-    },
-    body: packed.gzipped as unknown as BodyInit,
-    ...(input.signal ? { signal: input.signal } : {}),
-  });
-
-  if (!uploadResp.ok) {
-    throw new TransportError(
-      `Template build context staging upload failed with HTTP ${uploadResp.status}`,
-      { phase: "write" },
-    );
+  const rawMethod = (uploadInit.upload.method || "PUT").toUpperCase() as HttpMethod;
+  if (!ALLOWED_UPLOAD_METHODS.has(rawMethod)) {
+    throw new ValidationError(`Unsupported staging upload HTTP method: ${rawMethod}`);
   }
 
-  await client.templates.files.waitUntilReady(created.id, uploadInit.id, {
-    ...input.waitOptions,
-    signal: input.signal ?? input.waitOptions?.signal,
+  const normalizedHeaders = new Headers(uploadInit.upload.headers);
+  if (!normalizedHeaders.has("content-type")) {
+    normalizedHeaders.set("content-type", "application/gzip");
+  }
+  const uploadHeaders: Record<string, string> = {};
+  normalizedHeaders.forEach((value, key) => {
+    uploadHeaders[key] = value;
   });
 
-  const destination = input.contextDestination ?? "/tmp/gmi-build-context";
-  const rewrittenDockerfile = rewriteDockerfileContextPaths(rawDockerfile, destination);
+  const stagingTransport = client.sandboxes.transport.withOverrides({
+    fetch: input.fetch,
+    maxRetries: 0,
+  });
+
+  try {
+    await stagingTransport.request({
+      method: rawMethod,
+      url: uploadUrl.toString(),
+      headers: uploadHeaders,
+      body: packed.gzipped,
+      signal: input.signal,
+    });
+  } catch (err) {
+    if (err instanceof ApiError) {
+      throw new TransportError(
+        `Template build context staging upload failed with HTTP ${err.statusCode}`,
+        { phase: "write", cause: err },
+      );
+    }
+    throw err;
+  }
+
+  const waitSignal = combineAbortSignals(input.signal, input.waitOptions?.signal);
+  await client.templates.files.waitUntilReady(created.id, uploadInit.id, {
+    ...input.waitOptions,
+    signal: waitSignal,
+  });
 
   const build = await client.templates.builds.start(
     created.id,

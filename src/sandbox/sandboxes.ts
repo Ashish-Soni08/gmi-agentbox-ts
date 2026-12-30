@@ -1,6 +1,8 @@
 import type { SandboxId, SandboxKey } from "../core/brands.js";
 import { TerminalStateError, ValidationError } from "../core/errors.js";
-import { buildUrl, type QueryParams } from "../core/http.js";
+import type { HttpTransport } from "../core/http.js";
+import { openManagedSandbox, type DisposableHandle } from "../core/lifecycle.js";
+import { PlaneClient, withMetadataQuery } from "../core/plane.js";
 import { pollUntil } from "../core/polling.js";
 import {
   assertPositiveInteger,
@@ -16,14 +18,14 @@ import {
   decodeSetTimeoutResult,
   unwrapEnvelope,
 } from "./decoders.js";
-import { SandboxFiles } from "./files.js";
-import { SandboxShell } from "./shell.js";
 import {
   SANDBOX_V2_METADATA_LIMITS,
   type ControlPlaneDeps,
-  type Snapshot,
-  type SnapshotCollection,
-} from "./snapshots.js";
+  type DataPlaneDeps,
+} from "./deps.js";
+import { SandboxFiles } from "./files.js";
+import { SandboxShell } from "./shell.js";
+import type { Snapshot, SnapshotCollection } from "./snapshots.js";
 import type {
   ConnectSandboxOptions,
   CreateSandboxInput,
@@ -98,27 +100,27 @@ export class Sandbox {
     return this.collection.connect(this.current.id, options);
   }
 
-  async refresh(options?: RequestOptions): Promise<Sandbox> {
+  async refresh(options?: RequestOptions): Promise<this> {
     const fresh = await this.collection.get(this.current.id, options);
     this.current = fresh.data;
     return this;
   }
 
-  async waitUntilRunning(options?: WaitOptions): Promise<Sandbox> {
+  async waitUntilRunning(options?: WaitOptions): Promise<this> {
     return this.pollState("running", RUNNING_FAILURE_STATES, options);
   }
 
-  async waitUntilPaused(options?: WaitOptions): Promise<Sandbox> {
+  async waitUntilPaused(options?: WaitOptions): Promise<this> {
     return this.pollState("paused", PAUSED_FAILURE_STATES, options);
   }
 
-  async pause(options?: RequestOptions): Promise<Sandbox> {
+  async pause(options?: RequestOptions): Promise<this> {
     const nextState = await this.collection.pause(this.current.id, options);
     this.current = { ...this.current, state: nextState };
     return this;
   }
 
-  async resume(options?: ResumeSandboxOptions): Promise<Sandbox> {
+  async resume(options?: ResumeSandboxOptions): Promise<this> {
     const nextState = await this.collection.resume(this.current.id, options);
     this.current = { ...this.current, state: nextState };
     return this;
@@ -135,7 +137,7 @@ export class Sandbox {
   async updateMetadata(
     metadata: Readonly<Record<string, string>>,
     options?: RequestOptions,
-  ): Promise<Sandbox> {
+  ): Promise<this> {
     const updated = await this.collection.updateMetadata(this.current.id, metadata, options);
     this.current = updated.data;
     return this;
@@ -221,38 +223,23 @@ export class ConnectedSandbox extends Sandbox {
   ) {
     super(collection, record);
     this.connection = connection;
-    const dpDeps = {
+    const dpPlane = new PlaneClient({
       transport: collection.transport,
-      connection,
+      baseUrl: connection.dataPlaneUrl,
+      authHeaders: () => ({
+        Accept: "application/json",
+        "X-Access-Token": connection.accessToken,
+      }),
       sleep: collection.sleep,
       now: collection.now,
+    });
+    const dpDeps: DataPlaneDeps = {
+      plane: dpPlane,
+      connection,
     };
     this.commands = new SandboxCommands(dpDeps);
     this.files = new SandboxFiles(dpDeps);
     this.shell = new SandboxShell(dpDeps);
-  }
-
-  override async refresh(options?: RequestOptions): Promise<ConnectedSandbox> {
-    await super.refresh(options);
-    return this;
-  }
-
-  override async waitUntilRunning(options?: WaitOptions): Promise<ConnectedSandbox> {
-    await super.waitUntilRunning(options);
-    return this;
-  }
-
-  override async waitUntilPaused(options?: WaitOptions): Promise<ConnectedSandbox> {
-    await super.waitUntilPaused(options);
-    return this;
-  }
-
-  override async updateMetadata(
-    metadata: Readonly<Record<string, string>>,
-    options?: RequestOptions,
-  ): Promise<ConnectedSandbox> {
-    await super.updateMetadata(metadata, options);
-    return this;
   }
 }
 
@@ -263,8 +250,8 @@ export class SandboxCollection {
     this.deps = deps;
   }
 
-  get transport() {
-    return this.deps.transport;
+  get transport(): HttpTransport {
+    return this.deps.plane.transport;
   }
 
   get snapshots(): SnapshotCollection {
@@ -272,16 +259,23 @@ export class SandboxCollection {
   }
 
   get sleep(): ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined {
-    return this.deps.sleep;
+    return this.deps.plane.sleep;
   }
 
   get now(): (() => number) | undefined {
-    return this.deps.now;
+    return this.deps.plane.now;
+  }
+
+  open(
+    input: CreateSandboxInput,
+    waitOptions?: WaitOptions,
+  ): Promise<DisposableHandle<ConnectedSandbox>> {
+    return openManagedSandbox(() => this.create(input), waitOptions);
   }
 
   async create(input: CreateSandboxInput): Promise<ConnectedSandbox> {
-    const hasTemplate = input.templateId !== undefined && input.templateId.length > 0;
-    const hasSnapshot = input.snapshotId !== undefined && input.snapshotId.length > 0;
+    const hasTemplate = input.templateId !== undefined && input.templateId.trim().length > 0;
+    const hasSnapshot = input.snapshotId !== undefined && input.snapshotId.trim().length > 0;
     if (hasTemplate === hasSnapshot) {
       throw new ValidationError("Provide exactly one of templateId or snapshotId");
     }
@@ -336,10 +330,7 @@ export class SandboxCollection {
       }
     }
 
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, "/sandboxes"),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", "/sandboxes", {
       json: body,
       idempotencyKey: input.idempotencyKey,
       signal: input.signal,
@@ -365,22 +356,18 @@ export class SandboxCollection {
       throw new ValidationError('state filter "deleting" is not supported by Sandbox API v2');
     }
 
-    const query: Record<string, string | number | readonly string[] | undefined> = {
-      page: input?.page,
-      page_size: input?.pageSize,
-      idc_name: input?.idcName,
-      state: states,
-    };
-    if (input?.metadata) {
-      for (const [k, v] of Object.entries(input.metadata)) {
-        query[`metadata[${k}]`] = v;
-      }
-    }
+    const query = withMetadataQuery(
+      {
+        page: input?.page,
+        page_size: input?.pageSize,
+        idc_name: input?.idcName,
+        state: states,
+      },
+      input?.metadata,
+    );
 
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/sandboxes", query as QueryParams),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", "/sandboxes", {
+      query,
       signal: input?.signal,
     });
 
@@ -393,10 +380,7 @@ export class SandboxCollection {
 
   async get(sandboxId: SandboxId | string, options?: RequestOptions): Promise<Sandbox> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", `/sandboxes/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -414,10 +398,7 @@ export class SandboxCollection {
     }
     const body =
       options?.timeoutSeconds !== undefined ? { timeout: options.timeoutSeconds } : {};
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}/connect`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", `/sandboxes/${encodedId}/connect`, {
       json: body,
       signal: options?.signal,
     });
@@ -436,10 +417,7 @@ export class SandboxCollection {
   ): Promise<Sandbox> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
     validateMetadata(metadata, SANDBOX_V2_METADATA_LIMITS);
-    const resp = await this.deps.transport.request({
-      method: "PATCH",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("PATCH", `/sandboxes/${encodedId}`, {
       json: { metadata },
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
@@ -450,19 +428,16 @@ export class SandboxCollection {
 
   async delete(sandboxId: SandboxId | string, options?: RequestOptions): Promise<SandboxState> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const resp = await this.deps.transport.request({
-      method: "DELETE",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("DELETE", `/sandboxes/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
+    const fallbackState: SandboxState = resp.status === 202 ? "deleting" : "deleted";
     if (resp.body.byteLength > 0) {
       const { data } = unwrapEnvelope(resp.body, "deleteSandbox");
-      const rec = decodeSandboxRecord(data, "deleteSandbox.data");
-      return rec.state;
+      return decodeSandboxRecord(data, "deleteSandbox.data", fallbackState).state;
     }
-    return resp.status === 202 ? "deleting" : "deleted";
+    return fallbackState;
   }
 
   async setTimeout(
@@ -471,14 +446,11 @@ export class SandboxCollection {
     options?: RequestOptions,
   ): Promise<SetTimeoutResult> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    if (timeoutSeconds !== undefined && timeoutSeconds > 86_400) {
-      throw new ValidationError(`timeoutSeconds must be <= 86400, got ${timeoutSeconds}`);
+    if (timeoutSeconds !== undefined) {
+      assertPositiveInteger(timeoutSeconds, "timeoutSeconds", 0, 86_400);
     }
     const body = timeoutSeconds !== undefined ? { timeout: timeoutSeconds } : {};
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}/timeout`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", `/sandboxes/${encodedId}/timeout`, {
       json: body,
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
@@ -488,16 +460,13 @@ export class SandboxCollection {
 
   async pause(sandboxId: SandboxId | string, options?: RequestOptions): Promise<SandboxState> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}/pause`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", `/sandboxes/${encodedId}/pause`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
     if (resp.body.byteLength > 0) {
       const { data } = unwrapEnvelope(resp.body, "pauseSandbox");
-      return decodeSandboxRecord(data, "pauseSandbox.data").state;
+      return decodeSandboxRecord(data, "pauseSandbox.data", "pausing").state;
     }
     return "pausing";
   }
@@ -512,16 +481,13 @@ export class SandboxCollection {
     }
     const body =
       options?.timeoutSeconds !== undefined ? { timeout: options.timeoutSeconds } : {};
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}/resume`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", `/sandboxes/${encodedId}/resume`, {
       json: body,
       signal: options?.signal,
     });
     if (resp.body.byteLength > 0) {
       const { data } = unwrapEnvelope(resp.body, "resumeSandbox");
-      return decodeSandboxRecord(data, "resumeSandbox.data").state;
+      return decodeSandboxRecord(data, "resumeSandbox.data", "resuming").state;
     }
     return "resuming";
   }
@@ -532,10 +498,7 @@ export class SandboxCollection {
     options?: RequestOptions,
   ): Promise<EgressActionResult> {
     const encodedId = encodePathSegment(sandboxId, "sandboxId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/sandboxes/${encodedId}/actions`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", `/sandboxes/${encodedId}/actions`, {
       json: {
         action: "update_egress_policy",
         params: {

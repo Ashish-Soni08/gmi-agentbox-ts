@@ -1,6 +1,6 @@
 import type { BuildId, TemplateFileId, TemplateId } from "../core/brands.js";
 import { assertNever, TerminalStateError, ValidationError } from "../core/errors.js";
-import { buildUrl, type QueryParams } from "../core/http.js";
+import type { QueryParams } from "../core/http.js";
 import { pollUntil } from "../core/polling.js";
 import { assertPositiveInteger, encodePathSegment } from "../core/validation.js";
 import {
@@ -13,7 +13,7 @@ import {
   decodeTemplateRecord,
   unwrapEnvelope,
 } from "./decoders.js";
-import type { ControlPlaneDeps } from "./snapshots.js";
+import type { ControlPlaneDeps } from "./deps.js";
 import type {
   BuildDefinition,
   BuildLogPage,
@@ -34,10 +34,19 @@ import type {
   WaitOptions,
 } from "./types.js";
 
-const TEMPLATE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export const TEMPLATE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_TEMPLATE_WAIT_TIMEOUT_MS = 600_000;
 const DEFAULT_TEMPLATE_POLL_MS = 2_000;
 const DEFAULT_FILE_WAIT_TIMEOUT_MS = 120_000;
+
+export function assertValidTemplateCreateParams(name: string, idempotencyKey: string): void {
+  if (!TEMPLATE_NAME_RE.test(name)) {
+    throw new ValidationError(`Template name "${name}" must match ${TEMPLATE_NAME_RE.source}`);
+  }
+  if (idempotencyKey.trim().length === 0) {
+    throw new ValidationError("idempotencyKey is required for templates.create");
+  }
+}
 
 function serializeBuildDefinition(build: BuildDefinition): Record<string, unknown> {
   let source: Record<string, unknown>;
@@ -117,10 +126,7 @@ export class TemplateFilesCollection {
     input: CreateTemplateFileInput,
   ): Promise<TemplateFileUpload> {
     const encodedTemplateId = encodePathSegment(templateId, "templateId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedTemplateId}/files`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", `/templates/${encodedTemplateId}/files`, {
       json: {
         name: input.name,
         content_type: input.contentType ?? "application/gzip",
@@ -139,13 +145,14 @@ export class TemplateFilesCollection {
   ): Promise<TemplateFileRecord> {
     const encodedTemplateId = encodePathSegment(templateId, "templateId");
     const encodedFileId = encodePathSegment(fileId, "fileId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedTemplateId}/files/${encodedFileId}`),
-      headers: this.deps.authHeaders(),
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-    });
+    const resp = await this.deps.plane.request(
+      "GET",
+      `/templates/${encodedTemplateId}/files/${encodedFileId}`,
+      {
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      },
+    );
     return decodeTemplateFileRecord(resp.body);
   }
 
@@ -159,8 +166,8 @@ export class TemplateFilesCollection {
       pollIntervalMs: options?.pollIntervalMs ?? 1_000,
       resource: `template file ${fileId}`,
       signal: options?.signal,
-      sleep: this.deps.sleep,
-      now: this.deps.now,
+      sleep: this.deps.plane.sleep,
+      now: this.deps.plane.now,
       check: async () => {
         const record = await this.get(templateId, fileId, { signal: options?.signal });
         if (record.state === "ready") {
@@ -168,7 +175,8 @@ export class TemplateFilesCollection {
         }
         if (record.state === "error" || record.state === "failed" || record.state === "expired") {
           throw new TerminalStateError(
-            record.statusReason ?? `Template file ${fileId} reached terminal state "${record.state}"`,
+            record.statusReason ??
+              `Template file ${fileId} reached terminal state "${record.state}"`,
             { state: record.state, statusReason: record.statusReason },
           );
         }
@@ -191,10 +199,7 @@ export class TemplateBuildsCollection {
     options?: RequestOptions,
   ): Promise<TemplateBuildRecord> {
     const encodedTemplateId = encodePathSegment(templateId, "templateId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedTemplateId}/builds`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", `/templates/${encodedTemplateId}/builds`, {
       json: serializeBuildDefinition(build),
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
@@ -211,14 +216,15 @@ export class TemplateBuildsCollection {
   ): Promise<TemplateBuildRecord> {
     const encodedTemplateId = encodePathSegment(templateId, "templateId");
     const encodedBuildId = encodePathSegment(buildId, "buildId");
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedTemplateId}/builds/${encodedBuildId}`),
-      headers: this.deps.authHeaders(),
-      json: serializeBuildDefinition(build),
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-    });
+    const resp = await this.deps.plane.request(
+      "POST",
+      `/templates/${encodedTemplateId}/builds/${encodedBuildId}`,
+      {
+        json: serializeBuildDefinition(build),
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      },
+    );
     const { data } = unwrapEnvelope(resp.body, "startTemplateBuild");
     return decodeTemplateBuildRecord(data, "startTemplateBuild.data");
   }
@@ -232,10 +238,8 @@ export class TemplateBuildsCollection {
       page: input?.page,
       page_size: input?.pageSize,
     };
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedTemplateId}/builds`, query),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", `/templates/${encodedTemplateId}/builds`, {
+      query,
       signal: input?.signal,
     });
     return decodePage(resp.body, "listTemplateBuilds", decodeTemplateBuildRecord);
@@ -248,13 +252,14 @@ export class TemplateBuildsCollection {
   ): Promise<TemplateBuildRecord> {
     const encodedTemplateId = encodePathSegment(templateId, "templateId");
     const encodedBuildId = encodePathSegment(buildId, "buildId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedTemplateId}/builds/${encodedBuildId}`),
-      headers: this.deps.authHeaders(),
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-    });
+    const resp = await this.deps.plane.request(
+      "GET",
+      `/templates/${encodedTemplateId}/builds/${encodedBuildId}`,
+      {
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      },
+    );
     const { data } = unwrapEnvelope(resp.body, "getTemplateBuild");
     return decodeTemplateBuildRecord(data, "getTemplateBuild.data");
   }
@@ -274,16 +279,14 @@ export class TemplateBuildsCollection {
       limit: params?.limit,
       level: params?.level,
     };
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(
-        this.deps.baseUrl,
-        `/templates/${encodedTemplateId}/builds/${encodedBuildId}/logs`,
+    const resp = await this.deps.plane.request(
+      "GET",
+      `/templates/${encodedTemplateId}/builds/${encodedBuildId}/logs`,
+      {
         query,
-      ),
-      headers: this.deps.authHeaders(),
-      signal: params?.signal,
-    });
+        signal: params?.signal,
+      },
+    );
     return decodeBuildLogPage(resp.body);
   }
 }
@@ -358,6 +361,7 @@ export class Template {
 
   async delete(options?: RequestOptions): Promise<void> {
     await this.collection.delete(this.current.id, options);
+    this.current = { ...this.current, status: "deleting" };
   }
 
   async builds(input?: ListTemplateBuildsInput): Promise<Page<TemplateBuildRecord>> {
@@ -385,22 +389,15 @@ export class TemplateCollection {
   }
 
   get sleep(): ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined {
-    return this.deps.sleep;
+    return this.deps.plane.sleep;
   }
 
   get now(): (() => number) | undefined {
-    return this.deps.now;
+    return this.deps.plane.now;
   }
 
   async create(input: CreateTemplateInput): Promise<TemplateMutationResult> {
-    if (!TEMPLATE_NAME_RE.test(input.name)) {
-      throw new ValidationError(
-        `Template name "${input.name}" must match ${TEMPLATE_NAME_RE.source}`,
-      );
-    }
-    if (input.idempotencyKey.trim().length === 0) {
-      throw new ValidationError("idempotencyKey is required for templates.create");
-    }
+    assertValidTemplateCreateParams(input.name, input.idempotencyKey);
 
     const idcName = input.idcName ?? this.deps.defaultIdcName;
     const body: Record<string, unknown> = {
@@ -423,10 +420,7 @@ export class TemplateCollection {
       body["build"] = serializeBuildDefinition(input.build);
     }
 
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, "/templates"),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", "/templates", {
       json: body,
       idempotencyKey: input.idempotencyKey,
       signal: input.signal,
@@ -441,10 +435,8 @@ export class TemplateCollection {
       page: input?.page,
       page_size: input?.pageSize,
     };
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/templates", query),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", "/templates", {
+      query,
       signal: input?.signal,
     });
     const page = decodePage(resp.body, "listTemplates", decodeTemplateRecord);
@@ -456,10 +448,7 @@ export class TemplateCollection {
 
   async get(templateId: TemplateId | string, options?: RequestOptions): Promise<Template> {
     const encodedId = encodePathSegment(templateId, "templateId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", `/templates/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -485,10 +474,7 @@ export class TemplateCollection {
       body["labels"] = patch.labels;
     }
 
-    const resp = await this.deps.transport.request({
-      method: "PATCH",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("PATCH", `/templates/${encodedId}`, {
       json: body,
       signal: patch.signal,
     });
@@ -498,10 +484,7 @@ export class TemplateCollection {
 
   async delete(templateId: TemplateId | string, options?: RequestOptions): Promise<void> {
     const encodedId = encodePathSegment(templateId, "templateId");
-    await this.deps.transport.request({
-      method: "DELETE",
-      url: buildUrl(this.deps.baseUrl, `/templates/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    await this.deps.plane.request("DELETE", `/templates/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AgentBoxClient,
   NotFoundError,
+  ProtocolError,
   TerminalStateError,
   ValidationError,
   decodeAgentBoxShellMessage,
@@ -315,6 +316,69 @@ describe("AgentBoxClient — sandboxes, exec, files, SSE stream, snapshots, and 
       await expect(sb.waitUntilRunning({ pollIntervalMs: 1 })).rejects.toSatisfy(
         (err: unknown) => err instanceof TerminalStateError && err.state === "error",
       );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("handles launch payload { task_id, id: null }, throws ProtocolError on malformed wire fields, validates timeoutSeconds, and supports sandboxes.open()", async () => {
+    const server = await startMockServer((req, res) => {
+      if (req.method === "POST" && req.path === "/deployments/ag-slug/tasks") {
+        // Server returns task_id plus id: null — normalized id MUST NOT be overwritten
+        sendJson(res, 201, { task_id: "task-preserved", id: null, status: "running" });
+        return;
+      }
+      if (req.method === "GET" && req.path === "/tasks/task-preserved") {
+        sendJson(res, 200, { id: "task-preserved", task_status: "running", deployment_slug: "ag-slug" });
+        return;
+      }
+      if (req.method === "DELETE" && req.path === "/tasks/task-preserved") {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && req.path === "/tasks/task-bad-status") {
+        sendJson(res, 200, { id: "task-bad-status" });
+        return;
+      }
+      if (req.method === "GET" && req.path === "/deployments/bad-env") {
+        sendJson(res, 200, { id: "ag-bad", slug: "bad-env", env: "not-an-array" });
+        return;
+      }
+      if (req.method === "GET" && req.path === "/deployments/empty-id") {
+        sendJson(res, 200, { id: "   ", slug: "empty-id" });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found", message: "not found" });
+    });
+
+    try {
+      const client = new AgentBoxClient({ apiKey: "ab-key", baseUrl: server.url, sleep: async () => {} });
+
+      // P1-2: { task_id, id: null } preserves task_id
+      const launched = await client.sandboxes.launch("ag-slug", { idcName: "idc-1" });
+      expect(launched.id).toBe("task-preserved");
+
+      // P1-2: Malformed wire payloads throw ProtocolError (never ValidationError or silent defaults)
+      await expect(client.sandboxes.get("task-bad-status")).rejects.toThrow(ProtocolError);
+      await expect(client.agents.get("bad-env")).rejects.toThrow(ProtocolError);
+      await expect(client.agents.get("empty-id")).rejects.toThrow(ProtocolError);
+
+      // P2-4: Strict timeoutSeconds validation rejects NaN, float, negative, and < 60
+      for (const badTimeout of [Number.NaN, 90.5, -10, 0, 59]) {
+        await expect(
+          client.sandboxes.launch("ag-slug", { idcName: "idc-1", timeoutSeconds: badTimeout }),
+        ).rejects.toThrow(ValidationError);
+        await expect(
+          client.sandboxes.resume("task-preserved", { timeoutSeconds: badTimeout }),
+        ).rejects.toThrow(ValidationError);
+      }
+
+      // P1-10: client.sandboxes.open() + delete() updates local status
+      {
+        await using handle = await client.sandboxes.open("ag-slug", { idcName: "idc-1" });
+        expect(handle.sandbox.id).toBe("task-preserved");
+      }
     } finally {
       await server.close();
     }

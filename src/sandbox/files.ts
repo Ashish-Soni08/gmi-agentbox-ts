@@ -1,12 +1,12 @@
-import { buildUrl, type HttpTransport, type QueryParams } from "../core/http.js";
+import type { QueryParams } from "../core/http.js";
+import { buildMultipartFileForm } from "../core/plane.js";
 import {
   extractFilenameFromContentDisposition,
   validateSandboxPath,
 } from "../core/validation.js";
-import type { DataPlaneDeps } from "./commands.js";
 import { decodeFileUploadEntries } from "./decoders.js";
+import type { DataPlaneDeps } from "./deps.js";
 import type {
-  DataPlaneConnection,
   FileDownloadResult,
   FileReadOptions,
   FileUploadEntry,
@@ -14,12 +14,10 @@ import type {
 } from "./types.js";
 
 export class SandboxFiles {
-  private readonly transport: HttpTransport;
-  private readonly connection: DataPlaneConnection;
+  private readonly deps: DataPlaneDeps;
 
   constructor(deps: DataPlaneDeps) {
-    this.transport = deps.transport;
-    this.connection = deps.connection;
+    this.deps = deps;
   }
 
   async download(path: string, options?: FileReadOptions): Promise<FileDownloadResult> {
@@ -28,16 +26,13 @@ export class SandboxFiles {
       path: validPath,
       username: options?.username,
     };
-    const headers: Record<string, string> = {
-      "X-Access-Token": this.connection.accessToken,
-    };
+    const headers: Record<string, string> = { Accept: "*/*" };
     if (options?.range !== undefined) {
       headers["Range"] = options.range;
     }
 
-    const resp = await this.transport.request({
-      method: "GET",
-      url: buildUrl(this.connection.dataPlaneUrl, "/files", query),
+    const resp = await this.deps.plane.request("GET", "/files", {
+      query,
       headers,
       signal: options?.signal,
     });
@@ -78,35 +73,16 @@ export class SandboxFiles {
   ): Promise<readonly FileUploadEntry[]> {
     const validPath = validateSandboxPath(path);
     const filename =
-      options?.filename ??
-      extractFilenameFromContentDisposition(null, validPath);
-
-    let blob: Blob;
-    if (content instanceof Blob) {
-      blob = content;
-    } else if (typeof content === "string") {
-      blob = new Blob([content], { type: options?.contentType ?? "application/octet-stream" });
-    } else {
-      const copy = new Uint8Array(content.byteLength);
-      copy.set(content);
-      blob = new Blob([copy], { type: options?.contentType ?? "application/octet-stream" });
-    }
-
-    const form = new FormData();
-    form.append("file", blob, filename);
+      options?.filename ?? extractFilenameFromContentDisposition(null, validPath);
+    const form = buildMultipartFileForm(content, filename, options?.contentType);
 
     const query: QueryParams = {
       path: validPath,
       username: options?.username,
     };
 
-    const resp = await this.transport.request({
-      method: "POST",
-      url: buildUrl(this.connection.dataPlaneUrl, "/files", query),
-      headers: {
-        Accept: "application/json",
-        "X-Access-Token": this.connection.accessToken,
-      },
+    const resp = await this.deps.plane.request("POST", "/files", {
+      query,
       body: form,
       signal: options?.signal,
     });

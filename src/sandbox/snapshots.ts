@@ -1,9 +1,10 @@
 import type { SandboxId, SnapshotId } from "../core/brands.js";
 import { TerminalStateError } from "../core/errors.js";
-import { buildUrl, type HttpTransport, type QueryParams } from "../core/http.js";
+import type { QueryParams } from "../core/http.js";
 import { pollUntil } from "../core/polling.js";
 import { encodePathSegment, validateMetadata } from "../core/validation.js";
 import { decodePage, decodeSnapshotRecord, unwrapEnvelope } from "./decoders.js";
+import { SANDBOX_V2_METADATA_LIMITS, type ControlPlaneDeps } from "./deps.js";
 import type {
   CreateSnapshotInput,
   ListSnapshotsInput,
@@ -23,21 +24,6 @@ const SNAPSHOT_FAILURE_STATES: ReadonlySet<SandboxSnapshotStatus> = new Set([
   "deleting",
   "delete_failed",
 ]);
-
-export const SANDBOX_V2_METADATA_LIMITS = {
-  maxKeys: 64,
-  maxKeyBytes: 128,
-  maxValueBytes: 1024,
-} as const;
-
-export interface ControlPlaneDeps {
-  readonly transport: HttpTransport;
-  readonly baseUrl: string;
-  readonly authHeaders: () => Record<string, string>;
-  readonly defaultIdcName: string | undefined;
-  readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
-  readonly now?: (() => number) | undefined;
-}
 
 export class Snapshot {
   private current: SnapshotRecord;
@@ -129,11 +115,11 @@ export class SnapshotCollection {
   }
 
   get sleep(): ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined {
-    return this.deps.sleep;
+    return this.deps.plane.sleep;
   }
 
   get now(): (() => number) | undefined {
-    return this.deps.now;
+    return this.deps.plane.now;
   }
 
   async create(input: CreateSnapshotInput): Promise<Snapshot> {
@@ -150,10 +136,7 @@ export class SnapshotCollection {
       body["metadata"] = input.metadata;
     }
 
-    const resp = await this.deps.transport.request({
-      method: "POST",
-      url: buildUrl(this.deps.baseUrl, "/snapshots"),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("POST", "/snapshots", {
       json: body,
       idempotencyKey: input.idempotencyKey,
       signal: input.signal,
@@ -172,10 +155,8 @@ export class SnapshotCollection {
       page_size: input?.pageSize,
     };
 
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, "/snapshots", query),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", "/snapshots", {
+      query,
       signal: input?.signal,
     });
 
@@ -188,10 +169,7 @@ export class SnapshotCollection {
 
   async get(snapshotId: SnapshotId | string, options?: RequestOptions): Promise<Snapshot> {
     const encodedId = encodePathSegment(snapshotId, "snapshotId");
-    const resp = await this.deps.transport.request({
-      method: "GET",
-      url: buildUrl(this.deps.baseUrl, `/snapshots/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("GET", `/snapshots/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
@@ -212,10 +190,7 @@ export class SnapshotCollection {
       body["metadata"] = patch.metadata;
     }
 
-    const resp = await this.deps.transport.request({
-      method: "PATCH",
-      url: buildUrl(this.deps.baseUrl, `/snapshots/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.deps.plane.request("PATCH", `/snapshots/${encodedId}`, {
       json: body,
       signal: patch.signal,
     });
@@ -225,10 +200,7 @@ export class SnapshotCollection {
 
   async delete(snapshotId: SnapshotId | string, options?: RequestOptions): Promise<void> {
     const encodedId = encodePathSegment(snapshotId, "snapshotId");
-    await this.deps.transport.request({
-      method: "DELETE",
-      url: buildUrl(this.deps.baseUrl, `/snapshots/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    await this.deps.plane.request("DELETE", `/snapshots/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });

@@ -50,14 +50,30 @@ export function validateSandboxPath(sandboxPath: string): string {
   if (sandboxPath.length === 0) {
     throw new ValidationError("Sandbox path must be a non-empty absolute path");
   }
+  if (sandboxPath.includes("\0")) {
+    throw new ValidationError(`Sandbox path must not contain NUL bytes: "${sandboxPath}"`);
+  }
+  if (!sandboxPath.startsWith("/")) {
+    throw new ValidationError(`Sandbox path must be absolute: "${sandboxPath}"`);
+  }
   let decoded: string;
   try {
     decoded = decodeURIComponent(sandboxPath);
   } catch (cause) {
     throw new ValidationError(`Invalid URL encoding in sandbox path: "${sandboxPath}"`, { cause });
   }
+  if (decoded.includes("\0")) {
+    throw new ValidationError(`Sandbox path must not contain NUL bytes: "${sandboxPath}"`);
+  }
   if (!decoded.startsWith("/")) {
     throw new ValidationError(`Sandbox path must be absolute: "${sandboxPath}"`);
+  }
+  for (const segment of sandboxPath.split("/")) {
+    if (segment === "." || segment === "..") {
+      throw new ValidationError(
+        `Sandbox path must not contain "." or ".." segments: "${sandboxPath}"`,
+      );
+    }
   }
   for (const segment of decoded.split("/")) {
     if (segment === "." || segment === "..") {

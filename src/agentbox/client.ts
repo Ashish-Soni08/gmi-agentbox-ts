@@ -1,22 +1,16 @@
 import { asControlPlaneToken, type ControlPlaneToken } from "../core/brands.js";
 import { parseAgentBoxV1Error } from "../core/errors.js";
-import { buildUrl, HttpTransport } from "../core/http.js";
+import { HttpTransport } from "../core/http.js";
+import { PlaneClient, readEnv } from "../core/plane.js";
 import { assertValidApiKey, assertValidBaseUrl } from "../core/validation.js";
 import { AgentCollection } from "./agents.js";
-import { IdcCollection, ProductCollection, type AgentBoxDeps } from "./catalog.js";
+import { IdcCollection, ProductCollection } from "./catalog.js";
 import { decodeEligibility } from "./decoders.js";
 import { AgentBoxSandboxCollection } from "./sandboxes.js";
 import { AgentBoxSnapshotCollection } from "./snapshots.js";
 import type { AgentBoxClientOptions, AgentBoxRequestOptions, Eligibility } from "./types.js";
 
 export const DEFAULT_AGENTBOX_BASE_URL = "https://api.gmi-serving.com/v1/agents";
-
-function readEnv(name: string): string | undefined {
-  if (typeof process === "undefined" || typeof process.env === "undefined") {
-    return undefined;
-  }
-  return process.env[name];
-}
 
 export class AgentBoxClient {
   readonly baseUrl: string;
@@ -27,8 +21,7 @@ export class AgentBoxClient {
   readonly snapshots: AgentBoxSnapshotCollection;
 
   private readonly apiKey: ControlPlaneToken;
-  private readonly transport: HttpTransport;
-  private readonly deps: AgentBoxDeps;
+  private readonly plane: PlaneClient;
 
   constructor(options?: AgentBoxClientOptions) {
     const rawKey = options?.apiKey ?? readEnv("GMI_AGENTBOX_API_KEY");
@@ -38,7 +31,7 @@ export class AgentBoxClient {
       options?.baseUrl ?? readEnv("GMI_AGENTBOX_BASE_URL") ?? DEFAULT_AGENTBOX_BASE_URL;
     this.baseUrl = assertValidBaseUrl(rawBaseUrl, "baseUrl");
 
-    this.transport = new HttpTransport({
+    const transport = new HttpTransport({
       fetch: options?.fetch,
       timeoutMs: options?.timeoutMs,
       maxRetries: options?.maxRetries,
@@ -49,8 +42,8 @@ export class AgentBoxClient {
       errorParser: parseAgentBoxV1Error,
     });
 
-    this.deps = {
-      transport: this.transport,
+    this.plane = new PlaneClient({
+      transport,
       baseUrl: this.baseUrl,
       authHeaders: () => ({
         Accept: "application/json",
@@ -58,32 +51,20 @@ export class AgentBoxClient {
       }),
       sleep: options?.sleep,
       now: options?.now,
-    };
+    });
 
-    this.idcs = new IdcCollection(this.deps);
-    this.products = new ProductCollection(this.deps);
-    this.snapshots = new AgentBoxSnapshotCollection(this.deps);
-    this.sandboxes = new AgentBoxSandboxCollection(this.deps, this.snapshots);
-    this.agents = new AgentCollection(this.deps, this.sandboxes, this.snapshots);
-    this.snapshots.setListSource(this.agents);
+    this.idcs = new IdcCollection(this.plane);
+    this.products = new ProductCollection(this.plane);
+    this.snapshots = new AgentBoxSnapshotCollection(this.plane);
+    this.sandboxes = new AgentBoxSandboxCollection(this.plane, this.snapshots);
+    this.agents = new AgentCollection(this.plane, this.sandboxes, this.snapshots);
   }
 
   async eligibility(options?: AgentBoxRequestOptions): Promise<Eligibility> {
-    const resp = await this.transport.request({
-      method: "GET",
-      url: buildUrl(this.baseUrl, "/eligibility"),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("GET", "/eligibility", {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
     return decodeEligibility(resp.body);
-  }
-
-  health(): { readonly status: "ok"; readonly baseUrl: string; readonly authenticated: boolean } {
-    return {
-      status: "ok",
-      baseUrl: this.baseUrl,
-      authenticated: this.apiKey.length > 0,
-    };
   }
 }

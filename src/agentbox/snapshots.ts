@@ -1,14 +1,13 @@
-import type { AgentSlug, SnapshotId } from "../core/brands.js";
+import { asAgentSlug, type AgentSlug, type SnapshotId } from "../core/brands.js";
+import { asArray, asRecord, parseJsonBytes } from "../core/decode.js";
 import { NotFoundError, TerminalStateError, ValidationError } from "../core/errors.js";
-import { buildUrl } from "../core/http.js";
+import type { PlaneClient } from "../core/plane.js";
 import { pollUntil } from "../core/polling.js";
 import { encodePathSegment } from "../core/validation.js";
-import type { AgentBoxDeps } from "./catalog.js";
 import {
   decodeAgentBoxSnapshotDeletion,
   decodeAgentBoxSnapshotRecord,
 } from "./decoders.js";
-import { asRecord, parseJsonBytes } from "../core/decode.js";
 import type {
   AgentBoxRequestOptions,
   AgentBoxSnapshotDeletion,
@@ -20,22 +19,12 @@ const DEFAULT_SNAPSHOT_WAIT_MS = 300_000;
 const DEFAULT_SNAPSHOT_POLL_MS = 2_000;
 const SNAPSHOT_FAILURE_STATUSES = new Set(["error", "deleting", "delete_failed"]);
 
-export interface SnapshotListSource {
-  listSnapshots(slug: AgentSlug | string, options?: AgentBoxRequestOptions): Promise<readonly AgentBoxSnapshot[]>;
-}
-
 export class AgentBoxSnapshot {
   private current: AgentBoxSnapshotRecord;
   private readonly collection: AgentBoxSnapshotCollection;
-  private readonly listSource: SnapshotListSource;
 
-  constructor(
-    collection: AgentBoxSnapshotCollection,
-    listSource: SnapshotListSource,
-    record: AgentBoxSnapshotRecord,
-  ) {
+  constructor(collection: AgentBoxSnapshotCollection, record: AgentBoxSnapshotRecord) {
     this.collection = collection;
-    this.listSource = listSource;
     this.current = record;
   }
 
@@ -65,7 +54,7 @@ export class AgentBoxSnapshot {
         "Snapshot agentSlug is unknown; obtain the snapshot through Agent.listSnapshots() or Sandbox.createSnapshot()",
       );
     }
-    const snapshots = await this.listSource.listSnapshots(this.current.agentSlug, options);
+    const snapshots = await this.collection.listByAgent(this.current.agentSlug, options);
     const match = snapshots.find((s) => s.id === this.current.id);
     if (!match) {
       throw new NotFoundError({
@@ -122,30 +111,42 @@ export class AgentBoxSnapshot {
 }
 
 export class AgentBoxSnapshotCollection {
-  private readonly deps: AgentBoxDeps;
-  private listSource: SnapshotListSource | undefined;
+  private readonly plane: PlaneClient;
 
-  constructor(deps: AgentBoxDeps) {
-    this.deps = deps;
-  }
-
-  setListSource(source: SnapshotListSource): void {
-    this.listSource = source;
+  constructor(plane: PlaneClient) {
+    this.plane = plane;
   }
 
   get sleep(): ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined {
-    return this.deps.sleep;
+    return this.plane.sleep;
   }
 
   get now(): (() => number) | undefined {
-    return this.deps.now;
+    return this.plane.now;
   }
 
   wrap(record: AgentBoxSnapshotRecord): AgentBoxSnapshot {
-    if (!this.listSource) {
-      throw new ValidationError("Snapshot list source not initialized");
-    }
-    return new AgentBoxSnapshot(this, this.listSource, record);
+    return new AgentBoxSnapshot(this, record);
+  }
+
+  async listByAgent(
+    slug: AgentSlug | string,
+    options?: AgentBoxRequestOptions,
+  ): Promise<readonly AgentBoxSnapshot[]> {
+    const encodedSlug = encodePathSegment(slug, "agentSlug");
+    const resp = await this.plane.request("GET", `/deployments/${encodedSlug}/snapshots`, {
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
+    });
+    const root = asRecord(parseJsonBytes(resp.body, "listSnapshots"), "listSnapshots");
+    const arr =
+      root["snapshots"] === undefined || root["snapshots"] === null
+        ? []
+        : asArray(root["snapshots"], "listSnapshots.snapshots");
+    const brandSlug = asAgentSlug(slug);
+    return arr.map((item, idx) =>
+      this.wrap(decodeAgentBoxSnapshotRecord(item, `listSnapshots.snapshots[${idx}]`, brandSlug)),
+    );
   }
 
   async rename(
@@ -157,16 +158,15 @@ export class AgentBoxSnapshotCollection {
       throw new ValidationError("Snapshot name must be between 1 and 255 characters");
     }
     const encodedId = encodePathSegment(snapshotId, "snapshotId");
-    const resp = await this.deps.transport.request({
-      method: "PATCH",
-      url: buildUrl(this.deps.baseUrl, `/snapshots/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("PATCH", `/snapshots/${encodedId}`, {
       json: { name },
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
     const root = asRecord(parseJsonBytes(resp.body, "renameSnapshot"), "renameSnapshot");
-    return this.wrap(decodeAgentBoxSnapshotRecord(root["snapshot"] ?? root, "renameSnapshot.snapshot"));
+    return this.wrap(
+      decodeAgentBoxSnapshotRecord(root["snapshot"] ?? root, "renameSnapshot.snapshot"),
+    );
   }
 
   async delete(
@@ -174,10 +174,7 @@ export class AgentBoxSnapshotCollection {
     options?: AgentBoxRequestOptions,
   ): Promise<AgentBoxSnapshotDeletion> {
     const encodedId = encodePathSegment(snapshotId, "snapshotId");
-    const resp = await this.deps.transport.request({
-      method: "DELETE",
-      url: buildUrl(this.deps.baseUrl, `/snapshots/${encodedId}`),
-      headers: this.deps.authHeaders(),
+    const resp = await this.plane.request("DELETE", `/snapshots/${encodedId}`, {
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
     });
