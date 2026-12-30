@@ -340,6 +340,7 @@ export class SandboxCollection {
       resp.body,
       "createSandbox",
       this.deps.dataPlaneUrlBuilder,
+      "provisioning",
     );
     return new ConnectedSandbox(this, record, connection);
   }
@@ -406,6 +407,7 @@ export class SandboxCollection {
       resp.body,
       "connectSandbox",
       this.deps.dataPlaneUrlBuilder,
+      "running",
     );
     return new ConnectedSandbox(this, record, connection);
   }

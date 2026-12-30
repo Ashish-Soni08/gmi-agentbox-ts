@@ -136,7 +136,11 @@ describe("SandboxClient — templates, builds, files, products, and quotas", () 
           request_id: "q1",
           data: {
             org_id: "org-123",
-            items: [{ idc_name: "us-west-1", resource_type: "sandbox", quota_name: "instances", quota: 20, used: 2 }],
+            items: [
+              { idc_name: "us-west-1", resource_type: "sandbox", quota_name: "instances", quota_value: "", quota: 20, source: "org", used: 2 },
+              { idc_name: "us-west-1", resource_type: "sandbox", quota_name: "instance_type", quota_value: "gmi.sandbox.large", quota: 5, source: "config", used: 0 },
+              { idc_name: "us-west-1", resource_type: "sandbox", quota_name: "vcpu", quota_value: "", quota: null, source: "none", used: 0 },
+            ],
           },
         });
         return;
@@ -156,7 +160,12 @@ describe("SandboxClient — templates, builds, files, products, and quotas", () 
 
       const quotas = await client.quotas.get();
       expect(quotas.orgId).toBe("org-123");
+      expect(quotas.items).toHaveLength(3);
       expect(quotas.items[0]?.used).toBe(2);
+      expect(quotas.items[0]?.quotaValue).toBe("");
+      expect(quotas.items[1]?.quotaValue).toBe("gmi.sandbox.large");
+      expect(quotas.items[1]?.quota).toBe(5);
+      expect(quotas.items[2]?.quota).toBeUndefined();
 
       // Template CRUD + split upload + builds + logs
       const created = await client.templates.create({

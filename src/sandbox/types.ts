@@ -623,7 +623,7 @@ export interface QuotaUsageItem {
   readonly idcName: string | undefined;
   readonly resourceType: string;
   readonly quotaName: string;
-  readonly quotaValue: number | undefined;
+  readonly quotaValue: string | undefined;
   readonly quota: number | undefined;
   readonly source: string | undefined;
   readonly used: number;

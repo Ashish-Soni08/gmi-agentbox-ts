@@ -226,10 +226,11 @@ export function decodeCreateOrConnectResult(
   body: Uint8Array,
   context: string,
   urlBuilder: (key: SandboxKey, domain: string) => string,
+  fallbackState?: SandboxState,
 ): { readonly record: SandboxRecord; readonly connection: DataPlaneConnection } {
   const { data } = unwrapEnvelope(body, context);
   const rec = asRecord(data, `${context}.data`);
-  const record = decodeSandboxRecord(rec, `${context}.data`);
+  const record = decodeSandboxRecord(rec, `${context}.data`, fallbackState);
 
   const sandboxKey = decodeBrand(rec["sandbox_key"], `${context}.data.sandbox_key`, asSandboxKey);
   const domain = asString(rec["domain"], `${context}.data.domain`);
@@ -604,7 +605,7 @@ export function decodeQuotaUsage(body: Uint8Array): QuotaUsage {
         `getQuotaUsage.data.items[${idx}].resource_type`,
       ),
       quotaName: asString(entry["quota_name"], `getQuotaUsage.data.items[${idx}].quota_name`),
-      quotaValue: asOptionalNumber(
+      quotaValue: asOptionalString(
         entry["quota_value"],
         `getQuotaUsage.data.items[${idx}].quota_value`,
       ),

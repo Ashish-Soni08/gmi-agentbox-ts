@@ -445,4 +445,51 @@ describe("SandboxClient — sandboxes & two-plane auth separation", () => {
       await cpServer.close();
     }
   });
+
+  it("defaults state on create (provisioning) and connect (running) when server omits state", async () => {
+    const cpServer = await startMockServer((req, res) => {
+      if (req.method === "POST" && req.path === "/sandboxes") {
+        sendJson(res, 201, {
+          request_id: "r-create",
+          data: {
+            id: "sb-nostate",
+            sandbox_key: "k-nostate",
+            template_id: "tpl-1",
+            domain: "us-central-iowa16.gmicloud.ai",
+            sandbox_access_token: "dp-tok",
+            traffic_access_token: "tr-tok",
+          },
+        });
+        return;
+      }
+      if (req.method === "POST" && req.path === "/sandboxes/sb-nostate/connect") {
+        sendJson(res, 200, {
+          request_id: "r-connect",
+          data: {
+            id: "sb-nostate",
+            sandbox_key: "k-nostate",
+            template_id: "tpl-1",
+            domain: "us-central-iowa16.gmicloud.ai",
+            sandbox_access_token: "dp-tok-2",
+            traffic_access_token: "tr-tok-2",
+            end_at: "2026-12-30T23:47:05Z",
+          },
+        });
+        return;
+      }
+      sendJson(res, 404, { code: "Resource.NotFound", message: "not found" });
+    });
+
+    try {
+      const client = new SandboxClient({ apiKey: "cp-key", baseUrl: cpServer.url });
+      const created = await client.sandboxes.create({ templateId: "tpl-1" });
+      expect(created.state).toBe("provisioning");
+
+      const connected = await client.sandboxes.connect("sb-nostate", { timeoutSeconds: 60 });
+      expect(connected.state).toBe("running");
+      expect(connected.data.endAt).toBe("2026-12-30T23:47:05Z");
+    } finally {
+      await cpServer.close();
+    }
+  });
 });

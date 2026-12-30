@@ -5,6 +5,7 @@ import {
   SandboxClient,
   type ConnectedSandbox,
   type Snapshot,
+  type Template,
 } from "../src/index.js";
 
 /**
@@ -45,22 +46,9 @@ async function verifySandboxV2(): Promise<void> {
     console.log(`[v2] Product catalog (${idcName}): ${products.length} items`);
   }
 
-  // Resolve templateId
-  let templateId = process.env["GMI_SANDBOX_TEMPLATE_ID"]?.trim();
-  if (!templateId) {
-    const templates = await client.templates.list({ page: 1, pageSize: 20 });
-    const ready = templates.items.find((t) => t.latestBuildStatus === "ready");
-    if (!ready) {
-      throw new Error(
-        "No ready template found in account; set GMI_SANDBOX_TEMPLATE_ID to a ready template ID",
-      );
-    }
-    templateId = ready.id;
-    console.log(`[v2] Using existing ready template: ${templateId} (${ready.name})`);
-  }
-
   let activeSandbox: ConnectedSandbox | undefined;
   let activeSnapshot: Snapshot | undefined;
+  let tempTemplate: Template | undefined;
 
   let cleanupPromise: Promise<void> | undefined;
   const cleanup = (): Promise<void> => {
@@ -92,6 +80,18 @@ async function verifySandboxV2(): Promise<void> {
           }
         }
       }
+      const tpl = tempTemplate;
+      tempTemplate = undefined;
+      if (tpl) {
+        try {
+          await tpl.delete();
+          console.log(`[v2] Deleted temporary template ${tpl.id}`);
+        } catch (err) {
+          if (!(err instanceof NotFoundError)) {
+            console.error(`[v2] Failed to delete temporary template ${tpl.id}:`, err);
+          }
+        }
+      }
     })();
     return cleanupPromise;
   };
@@ -104,6 +104,31 @@ async function verifySandboxV2(): Promise<void> {
   process.once("SIGTERM", onSignal);
 
   try {
+    // Resolve templateId (or build + clean up a minimal temporary template when account has none)
+    let templateId = process.env["GMI_SANDBOX_TEMPLATE_ID"]?.trim();
+    if (!templateId) {
+      const templates = await client.templates.list({ page: 1, pageSize: 20 });
+      const ready = templates.items.find((t) => t.latestBuildStatus === "ready");
+      if (ready) {
+        templateId = ready.id;
+        console.log(`[v2] Using existing ready template: ${templateId} (${ready.name})`);
+      } else {
+        const tempName = `verify_${runId.slice(0, 8)}`;
+        const created = await client.templates.create({
+          name: tempName,
+          idcName,
+          resources: { type: "preset", product: "gmi.sandbox.small" },
+          build: { source: { type: "image", image: "ubuntu:22.04" } },
+          idempotencyKey: `tpl-${runId}`,
+        });
+        console.log(`[v2] Created temporary template ${created.id} (${tempName}), waiting for build...`);
+        tempTemplate = await client.templates.get(created.id);
+        await tempTemplate.waitUntilReady({ timeoutMs: 300_000, pollIntervalMs: 3_000 });
+        templateId = tempTemplate.id;
+        console.log(`[v2] Temporary template ${templateId} is ready`);
+      }
+    }
+
     // 2. Create sandbox with hard 180s TTL + Idempotency-Key
     activeSandbox = await client.sandboxes.create({
       templateId,
@@ -178,8 +203,6 @@ async function verifySandboxV2(): Promise<void> {
       "paused",
       "resuming",
       "evicting",
-      "checkpointing",
-      "updating",
     ],
   });
   if (remaining.items.length > 0) {
