@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit, behavioral, and compile-time type tests
+        run: npm run test:all
+
+      - name: Build dual ESM + CJS package
+        run: npm run build
+
+      - name: Validate package exports (publint + attw)
+        run: npm run check:pkg
+
+      - name: Smoke test ESM and CJS imports
+        run: |
+          node --input-type=module -e "import { SandboxClient, AgentBoxClient, withSandbox } from './dist/index.js'; import { uploadTree } from './dist/node.js'; if (!SandboxClient || !AgentBoxClient || !withSandbox || !uploadTree) process.exit(1);"
+          node -e "const root = require('./dist/index.cjs'); const sb = require('./dist/sandbox.cjs'); const ab = require('./dist/agentbox.cjs'); const nd = require('./dist/node.cjs'); if (!root.SandboxClient || !sb.SandboxClient || !ab.AgentBoxClient || !nd.uploadTree) process.exit(1);"

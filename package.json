@@ -1,0 +1,105 @@
+{
+  "name": "gmi-agentbox",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript/Node SDK for GMI Cloud Sandbox API v2 and AgentBox API v1.",
+  "keywords": [
+    "gmi",
+    "gmi-cloud",
+    "agentbox",
+    "sandbox",
+    "ai-agents",
+    "code-execution",
+    "sdk",
+    "typescript"
+  ],
+  "homepage": "https://github.com/Ashish-Soni08/gmi-agentbox-ts#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ashish-Soni08/gmi-agentbox-ts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Ashish-Soni08/gmi-agentbox-ts/issues"
+  },
+  "license": "MIT",
+  "author": "Ashish Soni",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.cts",
+  "typesVersions": {
+    "*": {
+      "sandbox": ["./dist/sandbox.d.cts"],
+      "agentbox": ["./dist/agentbox.d.cts"],
+      "node": ["./dist/node.d.cts"]
+    }
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./sandbox": {
+      "import": {
+        "types": "./dist/sandbox.d.ts",
+        "default": "./dist/sandbox.js"
+      },
+      "require": {
+        "types": "./dist/sandbox.d.cts",
+        "default": "./dist/sandbox.cjs"
+      }
+    },
+    "./agentbox": {
+      "import": {
+        "types": "./dist/agentbox.d.ts",
+        "default": "./dist/agentbox.js"
+      },
+      "require": {
+        "types": "./dist/agentbox.d.cts",
+        "default": "./dist/agentbox.cjs"
+      }
+    },
+    "./node": {
+      "import": {
+        "types": "./dist/node.d.ts",
+        "default": "./dist/node.js"
+      },
+      "require": {
+        "types": "./dist/node.d.cts",
+        "default": "./dist/node.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:types": "vitest run --typecheck --typecheck.only",
+    "test:all": "vitest run && vitest run --typecheck --typecheck.only",
+    "check:pkg": "publint --strict && attw --pack .",
+    "verify:live": "tsx scripts/verify-live.ts"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.6",
+    "@types/node": "^22.15.0",
+    "publint": "^0.3.12",
+    "tsup": "^8.4.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

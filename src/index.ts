@@ -1,0 +1,65 @@
+// Primary surface: GMI Sandbox API v2
+export * from "./sandbox.js";
+
+// Companion surface: GMI AgentBox API v1 (1:1 parity with official Go/Python AgentBox SDKs)
+export {
+  Agent,
+  AgentBoxClient,
+  AgentBoxSandbox,
+  AgentBoxSandboxCollection,
+  AgentBoxShellSession,
+  AgentBoxSnapshot,
+  AgentBoxSnapshotCollection,
+  AgentCollection,
+  DEFAULT_AGENTBOX_BASE_URL,
+  IdcCollection,
+  ProductCollection,
+  decodeAgentBoxShellMessage,
+  openAgentBoxSandbox,
+  withAgentBoxSandbox,
+  type AgentBoxBuildLogEntry,
+  type AgentBoxBuildLogPage,
+  type AgentBoxBuildLogParams,
+  type AgentBoxClientOptions,
+  type AgentBoxExecuteInput,
+  type AgentBoxExecution,
+  type AgentBoxFileDownload,
+  type AgentBoxPage,
+  type AgentBoxProduct,
+  type AgentBoxRequestOptions,
+  type AgentBoxSandboxExpiry,
+  type AgentBoxSandboxListParams,
+  type AgentBoxSandboxPause,
+  type AgentBoxSandboxRecord,
+  type AgentBoxSandboxResume,
+  type AgentBoxShellMessage,
+  type AgentBoxShellOptions,
+  type AgentBoxSnapshotDeletion,
+  type AgentBoxSnapshotRecord,
+  type AgentBoxTemplateBuild,
+  type AgentBoxTemplateBuildFailure,
+  type AgentBoxUploadFileInput,
+  type AgentBoxWaitOptions,
+  type AgentCreateInput,
+  type AgentRecord,
+  type AgentRuntime,
+  type AgentSandboxListParams,
+  type DisposableAgentBoxSandbox,
+  type Eligibility,
+  type Idc,
+  type LaunchSandboxInput,
+  type StreamEvent,
+} from "./agentbox.js";
+
+// Core transport & SSE utilities
+export {
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_TIMEOUT_MS,
+  HttpTransport,
+  MAX_REDIRECTS,
+  type FetchLike,
+  type HttpMethod,
+  type TelemetryEvent,
+} from "./core/http.js";
+export { parseSseStream, type SseEvent, type SseParseOptions } from "./core/sse.js";
+export { validateSandboxPath } from "./core/validation.js";
