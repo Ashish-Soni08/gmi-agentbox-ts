@@ -254,6 +254,12 @@ npm run verify:live
 
 Optionally export `GMI_SANDBOX_TEMPLATE_ID` (to target a specific ready template) and `GMI_AGENTBOX_API_KEY` (to also exercise AgentBox API v1 discovery).
 
+## Releasing
+
+1. Bump `version` in `package.json` (and sync `package-lock.json`) and document changes in [`CHANGELOG.md`](./CHANGELOG.md).
+2. Commit and push to `main`, then create and push a matching version tag (`git tag vX.Y.Z && git push origin vX.Y.Z`).
+3. `.github/workflows/release.yml` verifies the build and tests across Node 20 and 22, confirms the tag matches `package.json`, publishes to npm with provenance, and creates a GitHub Release. Manual dry runs are available via **Actions → Release → Run workflow** (`dry_run: true`).
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).

@@ -1,6 +1,6 @@
 {
   "name": "gmi-agentbox",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Zero-dependency TypeScript/Node SDK for GMI Cloud Sandbox API v2 and AgentBox API v1.",
   "keywords": [
     "gmi",
@@ -82,8 +82,12 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup",
     "prepare": "npm run build",

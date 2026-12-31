@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run npm publish with --dry-run (skip publishing and GitHub Release creation)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Verify tag matches package.json version
+        if: ${{ github.ref_type == 'tag' }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          PKG_VERSION="v$(node -p "require('./package.json').version")"
+          echo "Tag: ${TAG_NAME}, package.json: ${PKG_VERSION}"
+          if [ "${TAG_NAME}" != "${PKG_VERSION}" ]; then
+            echo "::error::Tag ${TAG_NAME} does not match package.json version ${PKG_VERSION}"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit, behavioral, and compile-time type tests
+        run: npm run test:all
+
+      - name: Build dual ESM + CJS package
+        run: npm run build
+
+      - name: Validate package exports (publint + attw)
+        run: npm run check:pkg
+
+  publish:
+    name: Publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Upgrade npm CLI for OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          npm install -g npm@latest
+          node -v
+          npm -v
+
+      - name: Install, build, and validate package
+        run: |
+          npm ci
+          npm run build
+          npm run check:pkg
+
+      - name: Dry-run npm publish
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: npm publish --dry-run --access public
+
+      - name: Publish to npm
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${BOOTSTRAP_TOKEN}" ]; then
+            echo "Publishing to npm with NPM_TOKEN bootstrap credential..."
+            trap 'rm -f "${HOME}/.npmrc"' EXIT
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "${HOME}/.npmrc"
+            NODE_AUTH_TOKEN="${BOOTSTRAP_TOKEN}" npm publish --access public --provenance
+          else
+            echo "Publishing to npm via OIDC Trusted Publishing..."
+            unset BOOTSTRAP_TOKEN NODE_AUTH_TOKEN NPM_TOKEN
+            npm publish --access public --provenance
+          fi
+
+      - name: Create GitHub Release
+        if: ${{ github.ref_type == 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG_NAME} already exists; skipping."
+          else
+            gh release create "${TAG_NAME}" --title "${TAG_NAME}" --generate-notes
+          fi
