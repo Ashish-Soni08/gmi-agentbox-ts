@@ -1,5 +1,7 @@
 # `gmi-agentbox` (`gmi-agentbox-ts`)
 
+[![npm version](https://img.shields.io/npm/v/gmi-agentbox.svg)](https://www.npmjs.com/package/gmi-agentbox)
+
 Zero-runtime-dependency TypeScript/Node 20+ SDK for **GMI Cloud Sandbox API v2** and **GMI Cloud AgentBox API v1**.
 
 GMI Cloud provides official Python (`gmi-sandbox-sdk`, `gmi-agentbox-sdk`) and Go (`GMISWE/agentbox-sdk-go`) SDKs for isolated cloud sandboxes. `gmi-agentbox` brings the same capabilities to TypeScript and Node.js with compile-time state safety, branded identifiers, leak-proof lifecycle helpers, and dual ESM + CJS exports.
@@ -28,13 +30,15 @@ GMI Cloud provides official Python (`gmi-sandbox-sdk`, `gmi-agentbox-sdk`) and G
 
 ## Installation
 
-Install directly from GitHub (`prepare` automatically builds `dist/` during installation):
+```bash
+npm install gmi-agentbox
+```
+
+Or install directly from source on GitHub (`prepare` automatically builds `dist/` during installation):
 
 ```bash
 npm install github:Ashish-Soni08/gmi-agentbox-ts
 ```
-
-> **Note:** `gmi-agentbox` is not yet published to the npm registry; `npm install gmi-agentbox` will be available after registry publication.
 
 Subpath imports:
 
