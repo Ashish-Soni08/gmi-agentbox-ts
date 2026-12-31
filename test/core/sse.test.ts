@@ -107,4 +107,40 @@ describe("parseSseStream", () => {
       },
     ]);
   });
+
+  it("swallows reader.cancel() rejections on AbortSignal without emitting unhandledRejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const controller = new AbortController();
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(": keepalive\n"));
+        },
+        cancel() {
+          return Promise.reject(new DOMException("This operation was aborted", "AbortError"));
+        },
+      });
+
+      const received: SseEvent[] = [];
+      await expect(
+        (async () => {
+          for await (const evt of parseSseStream(stream, { signal: controller.signal })) {
+            received.push(evt);
+            setTimeout(() => controller.abort(), 10);
+          }
+        })(),
+      ).rejects.toThrow(TransportError);
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(received).toHaveLength(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

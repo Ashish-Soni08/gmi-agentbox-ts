@@ -95,7 +95,7 @@ export async function* parseSseStream(
   };
 
   const onAbort = (): void => {
-    void reader.cancel(signal?.reason);
+    void reader.cancel(signal?.reason).catch(() => {});
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -113,6 +113,10 @@ export async function* parseSseStream(
           throw new TransportError("SSE stream aborted", { phase: "read", cause: signal.reason });
         }
         throw new TransportError("Failed reading SSE stream", { phase: "read", cause });
+      }
+
+      if (signal?.aborted) {
+        throw new TransportError("SSE stream aborted", { phase: "read", cause: signal.reason });
       }
 
       if (chunkResult.done) {

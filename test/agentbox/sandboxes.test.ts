@@ -4,10 +4,12 @@ import {
   NotFoundError,
   ProtocolError,
   TerminalStateError,
+  TransportError,
   ValidationError,
   decodeAgentBoxShellMessage,
   openAgentBoxSandbox,
   withAgentBoxSandbox,
+  type StreamEvent,
 } from "../../src/agentbox.js";
 import type { WebSocketLike } from "../../src/sandbox.js";
 import { sendJson, startMockServer } from "../helpers/mock-server.js";
@@ -380,6 +382,79 @@ describe("AgentBoxClient — sandboxes, exec, files, SSE stream, snapshots, and 
         expect(handle.sandbox.id).toBe("task-preserved");
       }
     } finally {
+      await server.close();
+    }
+  });
+
+  it("aborts AgentBoxSandbox.stream() against a real loopback HTTP SSE server without unhandled AbortError rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const server = await startMockServer((req, res) => {
+      if (req.method === "GET" && req.path === "/tasks/task-sse") {
+        sendJson(res, 200, { id: "task-sse", task_status: "running", deployment_slug: "ag-slug" });
+        return;
+      }
+      if (req.method === "GET" && req.path === "/tasks/task-sse/stream") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "text/event-stream");
+        res.write(": keepalive\n");
+        res.write('event: status\ndata: {"status":"running"}\n\n');
+        res.on("close", () => {
+          if (!res.writableEnded) {
+            res.end();
+          }
+        });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found", message: "not found" });
+    });
+
+    try {
+      const client = new AgentBoxClient({ apiKey: "ab-key", baseUrl: server.url });
+      const sb = await client.sandboxes.get("task-sse");
+
+      // Case 1: abort from a timer while awaiting the next event on a live fetch() SSE stream
+      {
+        const controller = new AbortController();
+        const received: StreamEvent[] = [];
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await expect(
+          (async () => {
+            for await (const evt of sb.stream({ signal: controller.signal })) {
+              received.push(evt);
+              if (received.length === 2) {
+                timer = setTimeout(() => controller.abort(), 15);
+              }
+            }
+          })(),
+        ).rejects.toThrow(TransportError);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+        expect(received).toHaveLength(2);
+      }
+
+      // Case 2: abort immediately before breaking out of the stream loop
+      {
+        const controller = new AbortController();
+        const received: StreamEvent[] = [];
+        for await (const evt of sb.stream({ signal: controller.signal })) {
+          received.push(evt);
+          controller.abort();
+          break;
+        }
+        expect(received).toHaveLength(1);
+      }
+
+      // Allow any microtasks/timers from Undici cancellation to settle
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
       await server.close();
     }
   });

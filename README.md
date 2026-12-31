@@ -28,9 +28,13 @@ GMI Cloud provides official Python (`gmi-sandbox-sdk`, `gmi-agentbox-sdk`) and G
 
 ## Installation
 
+Install directly from GitHub (`prepare` automatically builds `dist/` during installation):
+
 ```bash
-npm install gmi-agentbox
+npm install github:Ashish-Soni08/gmi-agentbox-ts
 ```
+
+> **Note:** `gmi-agentbox` is not yet published to the npm registry; `npm install gmi-agentbox` will be available after registry publication.
 
 Subpath imports:
 
